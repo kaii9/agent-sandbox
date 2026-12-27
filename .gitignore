@@ -1,0 +1,19 @@
+# Build outputs
+/bin/
+/dist/
+*.out
+*.prof
+*.test
+
+# Local caches & temporary files
+/.cache/
+.DS_Store
+*.swp
+*.tmp
+
+# Local secrets & generated dev certificates
+.env
+.env.local
+*.key
+*.pem
+!testdata/**/*.pem

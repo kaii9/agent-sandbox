@@ -1,0 +1,75 @@
+name: agent-sandbox-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${SANDBOX_PG_DB:-agent_sandbox}
+      POSTGRES_USER: ${SANDBOX_PG_USER:-sandbox}
+      POSTGRES_PASSWORD: ${SANDBOX_PG_PASSWORD:-sandbox-local-only}
+    ports:
+      - "${SANDBOX_PG_PORT:-15433}:5432"
+    volumes:
+      - sandbox-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SANDBOX_PG_USER:-sandbox} -d ${SANDBOX_PG_DB:-agent_sandbox}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${SANDBOX_REDIS_PORT:-16380}:6379"
+    volumes:
+      - sandbox-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${SANDBOX_MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${SANDBOX_MINIO_PASSWORD:-minioadmin}
+    ports:
+      - "${SANDBOX_MINIO_PORT:-19001}:9000"
+      - "${SANDBOX_MINIO_CONSOLE_PORT:-19002}:9001"
+    volumes:
+      - sandbox-minio:/data
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    ports:
+      - "${SANDBOX_PROM_PORT:-19090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - sandbox-prometheus:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    environment:
+      GF_SECURITY_ADMIN_USER: ${SANDBOX_GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${SANDBOX_GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "${SANDBOX_GRAFANA_PORT:-13000}:3000"
+    volumes:
+      - ./grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - sandbox-grafana:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  sandbox-postgres:
+  sandbox-redis:
+  sandbox-minio:
+  sandbox-prometheus:
+  sandbox-grafana:

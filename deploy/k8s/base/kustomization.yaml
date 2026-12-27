@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: agent-sandbox
+
+resources:
+  - namespace.yaml
+  - runtimeclass-gvisor.yaml
+  - configmap.yaml
+  - secret.yaml
+  - postgres.yaml
+  - redis.yaml
+  - minio.yaml
+  - control-plane.yaml
+  - sandbox-node-daemonset.yaml
+  - network-policy.yaml

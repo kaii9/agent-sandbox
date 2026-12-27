@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package sandbox.v1;
+
+option go_package = "github.com/kaii9/agent-sandbox/api/gen/sandbox/v1;sandboxv1";
+
+// SandboxNodeService defines the internal mTLS gRPC contract between the
+// Control Plane and Sandbox Node agents. Every mutating or execution RPC
+// carries session_id and lease_token so nodes reject stale fenced callers.
+service SandboxNodeService {
+  rpc Heartbeat(stream NodeHeartbeat) returns (stream NodeDirective);
+  rpc AllocateSandbox(AllocateRequest) returns (AllocateResponse);
+  rpc ExecStream(ExecRequest) returns (stream ExecEvent);
+  rpc PutFile(stream PutFileChunk) returns (PutFileResponse);
+  rpc GetFile(GetFileRequest) returns (stream GetFileChunk);
+  rpc SnapshotWorkspace(SnapshotRequest) returns (SnapshotResponse);
+  rpc RestoreWorkspace(RestoreRequest) returns (RestoreResponse);
+  rpc DestroySandbox(DestroyRequest) returns (DestroyResponse);
+}
+
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  NODE_STATUS_READY = 1;
+  NODE_STATUS_DRAINING = 2;
+  NODE_STATUS_OFFLINE = 3;
+}
+
+enum EgressMode {
+  EGRESS_MODE_UNSPECIFIED = 0;
+  EGRESS_MODE_DENY_ALL = 1;
+  EGRESS_MODE_ALLOWLIST = 2;
+}
+
+message EgressPolicy {
+  EgressMode mode = 1;
+  repeated string allowed_domains = 2;
+  repeated int32 allowed_ports = 3;
+}
+
+message WarmPoolSlotStatus {
+  string template = 1;
+  int32 available = 2;
+  int32 target_min = 3;
+  int32 target_max = 4;
+}
+
+message NodeHeartbeat {
+  string node_id = 1;
+  string grpc_addr = 2;
+  NodeStatus status = 3;
+  repeated WarmPoolSlotStatus warm_slots = 4;
+  int32 active_sessions = 5;
+  int32 max_sessions = 6;
+  double cpu_usage_pct = 7;
+  double mem_usage_pct = 8;
+  int64 timestamp_unix_ms = 9;
+  string runtime_name = 10;
+}
+
+message DrainDirective {
+  string reason = 1;
+}
+
+message ReconcileWarmPoolDirective {
+  string template = 1;
+  int32 target_min = 2;
+  int32 target_max = 3;
+}
+
+message DestroySandboxDirective {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  string reason = 4;
+}
+
+message NodeDirective {
+  string directive_id = 1;
+  oneof action {
+    DrainDirective drain = 2;
+    ReconcileWarmPoolDirective reconcile_warm_pool = 3;
+    DestroySandboxDirective destroy_sandbox = 4;
+  }
+}
+
+message ResourceLimits {
+  int64 memory_bytes = 1;
+  int64 nano_cpus = 2;
+  int64 pids_limit = 3;
+  int64 workspace_quota_bytes = 4;
+  int64 tmpfs_size_bytes = 5;
+}
+
+message AllocateRequest {
+  string session_id = 1;
+  string tenant_id = 2;
+  string lease_token = 3;
+  string template = 4;
+  EgressPolicy egress_policy = 5;
+  ResourceLimits limits = 6;
+  int32 ttl_sec = 7;
+  int32 idle_timeout_sec = 8;
+}
+
+message AllocateResponse {
+  string sandbox_ref = 1;
+  // "warm_pool" or "cold".
+  string source = 2;
+  int64 cold_start_ms = 3;
+  string runtime_name = 4;
+}
+
+message ExecRequest {
+  string exec_id = 1;
+  string session_id = 2;
+  string lease_token = 3;
+  string sandbox_ref = 4;
+  repeated string cmd = 5;
+  string cwd = 6;
+  map<string, string> env = 7;
+  int32 timeout_sec = 8;
+  int64 max_output_bytes = 9;
+}
+
+message ExecStarted {
+  int64 pid = 1;
+}
+
+message ExecTruncated {
+  int64 max_output_bytes = 1;
+  int64 stdout_bytes = 2;
+  int64 stderr_bytes = 3;
+}
+
+message ExecExited {
+  int32 exit_code = 1;
+  int64 duration_ms = 2;
+  int64 stdout_bytes = 3;
+  int64 stderr_bytes = 4;
+  bool truncated = 5;
+  string status = 6;
+  string error_code = 7;
+}
+
+message ExecError {
+  string error_code = 1;
+  string message = 2;
+}
+
+message ExecEvent {
+  string exec_id = 1;
+  int64 seq = 2;
+  int64 timestamp_unix_ms = 3;
+  oneof payload {
+    ExecStarted started = 4;
+    bytes stdout_chunk = 5;
+    bytes stderr_chunk = 6;
+    ExecTruncated truncated = 7;
+    ExecExited exited = 8;
+    ExecError error = 9;
+  }
+}
+
+message PutFileMeta {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  string path = 4;
+  uint32 mode = 5;
+  int64 declared_size_bytes = 6;
+}
+
+message PutFileChunk {
+  oneof payload {
+    PutFileMeta meta = 1;
+    bytes data = 2;
+  }
+}
+
+message PutFileResponse {
+  string path = 1;
+  int64 size_bytes = 2;
+  string sha256 = 3;
+}
+
+message GetFileRequest {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  string path = 4;
+  int64 max_bytes = 5;
+}
+
+message GetFileMeta {
+  string path = 1;
+  int64 size_bytes = 2;
+  string sha256 = 3;
+}
+
+message GetFileChunk {
+  oneof payload {
+    GetFileMeta meta = 1;
+    bytes data = 2;
+  }
+}
+
+message SnapshotRequest {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  string object_key = 4;
+  int64 max_archive_bytes = 5;
+}
+
+message SnapshotResponse {
+  string object_key = 1;
+  int64 archive_size_bytes = 2;
+  string sha256 = 3;
+  int64 file_count = 4;
+}
+
+message RestoreRequest {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  string object_key = 4;
+  string expected_sha256 = 5;
+  int64 max_extract_bytes = 6;
+  int64 max_file_count = 7;
+}
+
+message RestoreResponse {
+  int64 restored_bytes = 1;
+  int64 file_count = 2;
+}
+
+message DestroyRequest {
+  string session_id = 1;
+  string lease_token = 2;
+  string sandbox_ref = 3;
+  bool force = 4;
+}
+
+message DestroyResponse {
+  bool destroyed = 1;
+}

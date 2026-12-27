@@ -1,0 +1,22 @@
+[Unit]
+Description=Agent Sandbox Node Agent (gVisor Warm Pool)
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+Environment=SANDBOX_RUNTIME=runsc
+Environment=SANDBOX_NODE_GRPC_ADDR=:8091
+Environment=SANDBOX_NODE_METRICS_ADDR=:9091
+Environment=SANDBOX_WARMPOOL_SPEC=python3=4:8,node22=2:4,go1.25=2:4,bash-alpine=4:8
+Environment=SANDBOX_WARMPOOL_TTL=15m
+Environment=LOG_FORMAT=json
+EnvironmentFile=-/etc/agent-sandbox/node.env
+ExecStart=/usr/local/bin/sandbox-node
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=40s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
