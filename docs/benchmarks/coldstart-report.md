@@ -14,7 +14,7 @@
 | gVisor Version (`runsc --version`) | `runsc version release-20261226.0` (OCI spec `1.2.1`, `--platform=systrap`) |
 | Container Engine & Cgroups | Docker Server `29.10.2`, `CgroupVersion=2` |
 | Go Toolchain | `go1.25.4 linux/amd64` |
-| Git Commit SHA | `uncommitted` (working tree synced with `COPYFILE_DISABLE=1`, pre-initial-commit) |
+| Git Commit SHA | `288cfdc` (`288cfdc90735a980e27287e928219316729dc2db`, verified working tree baseline) |
 | Measurement Timestamp (UTC) | `2026-12-27T11:39:48Z` – `2026-12-27T11:40:16Z` |
 
 ### Exact Reproduction Commands

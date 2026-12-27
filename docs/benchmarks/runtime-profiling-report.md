@@ -10,7 +10,7 @@
      - `sandbox-cp-node1` (`10.140.0.2`): Control Plane + `gcp-node-1` + PostgreSQL 16 + Redis 7 + MinIO + Prometheus + Grafana + loopback `pprof` (`127.0.0.1:6060` CP / `127.0.0.1:6061` Node1)
      - `sandbox-node-2` (`10.140.0.3`): `gcp-node-2`
    - Kernel / Runtime: `Linux 7.0.0-1022-gcp`, `runsc version release-20261226.0` (systrap), Docker `29.10.2`, cgroup v2, Go `1.25.4`
-   - Git Commit SHA: `uncommitted` (working tree synced with `COPYFILE_DISABLE=1`, pre-initial-commit)
+   - Git Commit SHA: `288cfdc` (`288cfdc90735a980e27287e928219316729dc2db`, verified working tree baseline)
 
 ---
 
@@ -82,7 +82,7 @@ Cluster configuration (demonstrating both Warm Pool hit + bounded cold-start fal
 | Status | `VERIFIED_LINUX_HOST` (`2026-12-27T12:04:58Z`) |
 | Cluster Spec | 2 × GCP `n2-standard-4` (`4 vCPU / 15 GiB RAM` each; 8 vCPU total) |
 | Kernel & `runsc` Version | `Linux 7.0.0-1022-gcp` / `runsc release-20261226.0` / Docker `29.10.2` (cgroup v2) |
-| Git Commit SHA | `uncommitted` |
+| Git Commit SHA | `288cfdc` |
 | Concurrent Active `runsc` Sessions | **`200`** (`gcp-node-1`: 40 `warm_pool` + 60 `cold`; `gcp-node-2`: 40 `warm_pool` + 60 `cold`) |
 | Create Errors / Exec Errors | **`0` / `0`** |
 | Total Live `runsc` SSE Executions | **`600`** (`seq 1 200` × 3 rounds across all 200 concurrent sandboxes) |
