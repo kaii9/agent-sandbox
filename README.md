@@ -1,6 +1,7 @@
 # Agent Sandbox
 
 [![CI](https://github.com/kaii9/agent-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/kaii9/agent-sandbox/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)
 ![Isolation](https://img.shields.io/badge/Isolation-gVisor%20(runsc)%20%2B%20cgroup%20v2-blue)
 ![Protocol](https://img.shields.io/badge/Protocol-HTTP%2FSSE%20%7C%20MCP%20%7C%20mTLS%201.3%20gRPC-green)
