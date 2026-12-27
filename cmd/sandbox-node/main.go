@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"net"
@@ -147,13 +148,15 @@ func main() {
 		objStore = ms
 	}
 
+	if cfg.EgressAllowInsecureBridge {
+		slog.Warn("SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE=true enabled; allowlist containers may bypass HTTP_PROXY on bridge network (local dev only)")
+	}
 	egressProxy := egress.NewProxy(egress.Config{Metrics: metrics})
-	egressListen := os.Getenv("SANDBOX_EGRESS_LISTEN_ADDR")
-	egressAdvAddr := os.Getenv("SANDBOX_EGRESS_ADVERTISE_ADDR")
-	if egressListen != "" {
-		boundAddr, stopEgress, eErr := egressProxy.Start(ctx, egressListen)
+	egressAdvAddr := cfg.EgressAdvertiseAddr
+	if cfg.EgressListenAddr != "" {
+		boundAddr, stopEgress, eErr := egressProxy.Start(ctx, cfg.EgressListenAddr)
 		if eErr != nil {
-			slog.Error("start egress proxy failed", "addr", egressListen, "error", eErr)
+			slog.Error("start egress proxy failed", "addr", cfg.EgressListenAddr, "error", eErr)
 			os.Exit(1)
 		}
 		defer stopEgress()
@@ -167,16 +170,23 @@ func main() {
 		slog.Error("listen sandbox-node gRPC failed", "addr", cfg.GRPCAddr, "error", err)
 		os.Exit(1)
 	}
+	advertiseGRPCAddr := cfg.AdvertiseGRPCAddr
+	if advertiseGRPCAddr == "" {
+		advertiseGRPCAddr = grpcLn.Addr().String()
+	} else if _, port, splitErr := net.SplitHostPort(advertiseGRPCAddr); splitErr == nil && port == "0" {
+		advertiseGRPCAddr = grpcLn.Addr().String()
+	}
 	nodeSrv, err := nodeagent.NewServer(nodeagent.ServerConfig{
-		NodeID:            cfg.NodeID,
-		GRPCAddr:          grpcLn.Addr().String(),
-		ServiceToken:      cfg.ServiceToken,
-		MaxSessions:       cfg.MaxSessions,
-		ObjectStore:       objStore,
-		EgressProxy:       egressProxy,
-		EgressProxyAddr:   egressAdvAddr,
-		EgressNetworkMode: os.Getenv("SANDBOX_EGRESS_NETWORK"),
-		Metrics:           metrics,
+		NodeID:                    cfg.NodeID,
+		GRPCAddr:                  advertiseGRPCAddr,
+		ServiceToken:              cfg.ServiceToken,
+		MaxSessions:               cfg.MaxSessions,
+		ObjectStore:               objStore,
+		EgressProxy:               egressProxy,
+		EgressProxyAddr:           egressAdvAddr,
+		EgressNetworkMode:         cfg.EgressNetworkMode,
+		EgressAllowInsecureBridge: cfg.EgressAllowInsecureBridge,
+		Metrics:                   metrics,
 	}, rt, poolMgr, admission)
 	if err != nil {
 		slog.Error("init nodeagent server failed", "error", err)
@@ -184,7 +194,8 @@ func main() {
 	}
 	grpcSrv := nodeSrv.NewGRPCServer(grpcServerTLS...)
 	go func() {
-		slog.Info("sandbox-node gRPC server listening", "node_id", cfg.NodeID, "addr", grpcLn.Addr().String())
+		slog.Info("sandbox-node gRPC server listening",
+			"node_id", cfg.NodeID, "listen_addr", grpcLn.Addr().String(), "advertise_addr", advertiseGRPCAddr)
 		if serveErr := grpcSrv.Serve(grpcLn); serveErr != nil {
 			slog.Error("sandbox-node gRPC serve exited", "error", serveErr)
 			cancel()
@@ -205,10 +216,22 @@ func main() {
 		go nodeSrv.RunHeartbeatLoop(ctx, sandboxv1.NewSandboxNodeServiceClient(cpConn), cfg.HeartbeatInterval)
 	}
 
+	stopProbe := func() {}
 	if cfg.MetricsAddr != "" {
-		mux := telemetry.NewProbeMux(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), probeChecks...)
-		if _, err := telemetry.Bind(ctx, cfg.MetricsAddr, mux, cancel); err != nil {
-			slog.Error("bind metrics server failed", "error", err)
+		checks := append([]telemetry.ProbeCheck{{
+			Name: "draining",
+			Check: func(context.Context) error {
+				if nodeSrv.IsDraining() {
+					return errors.New("sandbox-node draining")
+				}
+				return nil
+			},
+		}}, probeChecks...)
+		mux := telemetry.NewProbeMux(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), checks...)
+		var bindErr error
+		_, stopProbe, bindErr = telemetry.Bind(cfg.MetricsAddr, mux, cancel)
+		if bindErr != nil {
+			slog.Error("bind metrics server failed", "error", bindErr)
 			os.Exit(1)
 		}
 	}
@@ -217,8 +240,14 @@ func main() {
 		"node_id", cfg.NodeID, "runtime", cfg.RuntimeName, "warm_templates", len(wpTemplates))
 	<-ctx.Done()
 
-	slog.Info("agent-sandbox node draining", "node_id", cfg.NodeID, "grace", cfg.ShutdownGrace)
+	slog.Info("agent-sandbox node draining", "node_id", cfg.NodeID, "drain_delay", cfg.ShutdownDrainDelay, "grace", cfg.ShutdownGrace)
+	// Step 1: Flip draining state so /readyz returns 503 and new allocations/execs are rejected.
 	nodeSrv.BeginDrain()
+	// Step 2: Allow load balancers / readiness probes to observe 503 before stopping listeners.
+	if cfg.ShutdownDrainDelay > 0 {
+		time.Sleep(cfg.ShutdownDrainDelay)
+	}
+	// Step 3: Drain in-flight executions, stop gRPC, close WarmPool, and sweep any in-flight orphans.
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace)
 	defer drainCancel()
 	if err := admission.Drain(drainCtx); err != nil {
@@ -240,6 +269,8 @@ func main() {
 	} else if swept > 0 {
 		slog.Info("shutdown orphan sweep cleaned in-flight containers", "node_id", cfg.NodeID, "swept", swept)
 	}
+	// Step 4: Shut down probe/metrics server last.
+	stopProbe()
 	slog.Info("agent-sandbox node shutdown complete", "node_id", cfg.NodeID)
 }
 

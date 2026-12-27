@@ -353,6 +353,31 @@ func (m *Manager) Status() map[string]domain.WarmSlotSummary {
 	return out
 }
 
+// ReconcileTemplate dynamically updates target min/max warm watermarks for an
+// existing template shard (invoked by Control Plane ReconcileWarmPool directives)
+// and triggers async refill if current availability is below the new targetMin.
+func (m *Manager) ReconcileTemplate(template domain.Template, targetMin, targetMax int) bool {
+	if targetMin < 0 {
+		targetMin = 0
+	}
+	if targetMax < targetMin {
+		targetMax = targetMin
+	}
+	shard, ok := m.shards[template]
+	if !ok {
+		return false
+	}
+	shard.mu.Lock()
+	shard.cfg.MinWarm = targetMin
+	shard.cfg.MaxWarm = targetMax
+	needRefill := len(shard.slots)+shard.inFlight < shard.cfg.MinWarm
+	shard.mu.Unlock()
+	if needRefill && !m.isClosed() {
+		triggerRefill(shard)
+	}
+	return true
+}
+
 // SweepExpired synchronously evicts warm slots older than SlotTTL across all
 // templates, destroys them, and triggers refill. Returns the number evicted.
 func (m *Manager) SweepExpired(ctx context.Context) int {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	sandboxv1 "github.com/kaii9/agent-sandbox/api/gen/sandbox/v1"
+	"github.com/kaii9/agent-sandbox/internal/domain"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -94,6 +95,17 @@ func (s *Server) runHeartbeatSession(ctx context.Context, client sandboxv1.Sandb
 	}
 }
 
+// handleDirective processes asynchronous Control Plane advisories received on
+// the bidirectional Heartbeat stream.
+//
+// Protocol division of labor:
+//   - Direct unary/stream RPCs (AllocateSandbox, ExecStream, PutFile, GetFile,
+//     SnapshotWorkspace, RestoreWorkspace, DestroySandbox) handle synchronous
+//     session-scoped operations where callers require immediate error codes and
+//     fencing verification.
+//   - Heartbeat NodeDirectives handle asynchronous node-level control advisories
+//     (Drain, dynamic WarmPool watermark reconciliation, and fallback async
+//     DestroySandbox when direct dial is unavailable).
 func (s *Server) handleDirective(ctx context.Context, dir *sandboxv1.NodeDirective) {
 	if dir == nil {
 		return
@@ -102,6 +114,17 @@ func (s *Server) handleDirective(ctx context.Context, dir *sandboxv1.NodeDirecti
 	case *sandboxv1.NodeDirective_Drain:
 		slog.Warn("received drain directive from control plane", "node_id", s.cfg.NodeID, "reason", action.Drain.GetReason())
 		s.BeginDrain()
+	case *sandboxv1.NodeDirective_ReconcileWarmPool:
+		r := action.ReconcileWarmPool
+		tmpl := domain.Template(r.GetTemplate())
+		applied := s.pool.ReconcileTemplate(tmpl, int(r.GetTargetMin()), int(r.GetTargetMax()))
+		slog.Info("processed reconcile_warm_pool directive",
+			"node_id", s.cfg.NodeID,
+			"template", r.GetTemplate(),
+			"target_min", r.GetTargetMin(),
+			"target_max", r.GetTargetMax(),
+			"applied", applied,
+		)
 	case *sandboxv1.NodeDirective_DestroySandbox:
 		d := action.DestroySandbox
 		destroyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

@@ -187,7 +187,7 @@ func TestM5ChaosNodeCrashMidExecAndScavengerRecovery(t *testing.T) {
 func TestM5ChaosBulkSSEDisconnectCancelsAllExecsCleanly(t *testing.T) {
 	t.Parallel()
 
-	const n = 50
+	const batch = 50
 	var activeExecs atomic.Int64
 	var canceledExecs atomic.Int64
 
@@ -204,37 +204,94 @@ func TestM5ChaosBulkSSEDisconnectCancelsAllExecsCleanly(t *testing.T) {
 		},
 	})
 
-	stack := startFullStack(t, rt, domain.TemplateBashAlpine, 10000, 1000, n+10)
+	// Build a dedicated test node sized for >= 50 simultaneous ExecStream calls.
+	st := store.NewMemoryStore()
+	lim := ratelimit.NewMemoryLimiter(10000, 1000, batch+16)
+	pool, err := warmpool.New(rt, warmpool.Config{
+		NodeID: "chaos-bulk-node",
+		Templates: []warmpool.TemplateConfig{
+			{Template: domain.TemplateBashAlpine, MinWarm: 2, MaxWarm: 4},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	pool.Start(bgCtx)
+	if err := pool.Prewarm(bgCtx); err != nil {
+		t.Fatal(err)
+	}
+	nodeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSrv, err := nodeagent.NewServer(nodeagent.ServerConfig{
+		NodeID:      "chaos-bulk-node",
+		GRPCAddr:    nodeLn.Addr().String(),
+		MaxSessions: batch + 16,
+	}, rt, pool, nodeagent.NewAdmission(batch+16, batch+16, 5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := nodeSrv.NewGRPCServer()
+	go func() { _ = grpcSrv.Serve(nodeLn) }()
 
-	// Create 1 active session shared across 50 concurrent SSE exec streams (or N sessions).
-	resp := doReq(t, stack.httpClient, http.MethodPost, stack.httpURL+"/v1/sessions", "key-tenant-a", nil, strings.NewReader(`{"template":"bash-alpine"}`))
+	sched := scheduler.New(st, scheduler.Config{HeartbeatTimeout: 30 * time.Second})
+	if err := sched.RecordHeartbeat(bgCtx, nodeSrv.BuildHeartbeat()); err != nil {
+		t.Fatal(err)
+	}
+	clients := scheduler.NewNodeClientPool("")
+	apiSrv, err := controlapi.NewServer(st, sched, clients, controlapi.NewStaticKeyAuthenticator(map[string]string{
+		"key-tenant-a": "tenant-a",
+	}), lim, lim, controlapi.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(apiSrv.Router())
+	t.Cleanup(func() {
+		httpSrv.Close()
+		_ = clients.Close()
+		grpcSrv.Stop()
+		_ = nodeLn.Close()
+		bgCancel()
+		_ = pool.Close(context.Background())
+	})
+
+	resp := doReq(t, httpSrv.Client(), http.MethodPost, httpSrv.URL+"/v1/sessions", "key-tenant-a", nil, strings.NewReader(`{"template":"bash-alpine"}`))
 	var created map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&created)
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create session = %d %+v", resp.StatusCode, created)
+	}
 	sessID := created["session_id"].(string)
 
 	// Adjust transport pool for 50 parallel SSE connections.
 	client := &http.Client{
-		Transport: &http.Transport{MaxIdleConnsPerHost: n * 2, MaxConnsPerHost: n * 2},
+		Transport: &http.Transport{MaxIdleConnsPerHost: batch * 2, MaxConnsPerHost: batch * 2},
 	}
 
 	baselineGoroutines := goruntime.NumGoroutine()
-	const batch = 8 // Matches nodeagent admission concurrency in startFullStack (8).
 	cancels := make([]context.CancelFunc, batch)
 	bodies := make([]ioCloser, batch)
 	var readyWG sync.WaitGroup
+	var errCount atomic.Int64
 	for i := range batch {
 		readyWG.Add(1)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancels[i] = cancel
 		go func(idx int) {
 			defer readyWG.Done()
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, stack.httpURL+"/v1/sessions/"+sessID+"/exec", strings.NewReader(`{"cmd":["hang"]}`))
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, httpSrv.URL+"/v1/sessions/"+sessID+"/exec", strings.NewReader(`{"cmd":["hang"]}`))
 			req.Header.Set("Authorization", "Bearer key-tenant-a")
 			req.Header.Set("Accept", "text/event-stream")
 			req.Header.Set("Content-Type", "application/json")
 			r, err := client.Do(req)
-			if err != nil {
+			if err != nil || r.StatusCode != http.StatusOK {
+				errCount.Add(1)
+				if r != nil {
+					r.Body.Close()
+				}
 				return
 			}
 			bodies[idx] = r.Body
@@ -247,8 +304,14 @@ func TestM5ChaosBulkSSEDisconnectCancelsAllExecsCleanly(t *testing.T) {
 		}(i)
 	}
 	readyWG.Wait()
+	if errCount.Load() != 0 {
+		t.Fatalf("failed to open all %d concurrent SSE streams (errors=%d)", batch, errCount.Load())
+	}
+	if active := activeExecs.Load(); active != batch {
+		t.Fatalf("activeExecs before bulk disconnect = %d, want %d", active, batch)
+	}
 
-	// Simultaneously sever all streaming SSE connections!
+	// Simultaneously sever all 50 streaming SSE connections!
 	for i := range batch {
 		cancels[i]()
 		if bodies[i] != nil {
@@ -256,7 +319,7 @@ func TestM5ChaosBulkSSEDisconnectCancelsAllExecsCleanly(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && (canceledExecs.Load() < batch || activeExecs.Load() != 0) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -265,9 +328,9 @@ func TestM5ChaosBulkSSEDisconnectCancelsAllExecsCleanly(t *testing.T) {
 	}
 
 	// Give runtime a moment to reap handlers and check goroutine stability.
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	afterGoroutines := goruntime.NumGoroutine()
-	if afterGoroutines > baselineGoroutines+25 {
+	if afterGoroutines > baselineGoroutines+30 {
 		t.Fatalf("possible goroutine leak after bulk SSE disconnect: before=%d after=%d", baselineGoroutines, afterGoroutines)
 	}
 }

@@ -5,8 +5,8 @@ namespace: agent-sandbox
 
 resources:
   - namespace.yaml
-  - runtimeclass-gvisor.yaml
   - configmap.yaml
+  - seccomp-configmap.yaml
   - secret.yaml
   - postgres.yaml
   - redis.yaml

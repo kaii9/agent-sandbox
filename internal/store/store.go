@@ -64,6 +64,7 @@ type TransitionSessionParams struct {
 	NodeID             string
 	SandboxRef         string
 	SnapshotKey        string
+	SnapshotSHA256     string
 	ColdStartMS        int64
 	Source             domain.SessionSource
 	Now                time.Time
@@ -77,6 +78,7 @@ type Store interface {
 	ListNodes(ctx context.Context) ([]domain.Node, error)
 
 	CreateSession(ctx context.Context, params CreateSessionParams) (domain.Session, bool, error)
+	DeleteIdempotencyKey(ctx context.Context, tenantID, idempotencyKey string) error
 	GetSession(ctx context.Context, sessionID, tenantID string) (domain.Session, bool, error)
 	ClaimSessionLease(ctx context.Context, params ClaimSessionParams) (ClaimResult, error)
 	RenewSessionLease(ctx context.Context, sessionID, tenantID, leaseToken string, now time.Time, leaseDuration time.Duration) (bool, error)

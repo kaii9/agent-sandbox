@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -478,6 +481,258 @@ func TestRT07_FileAPIPathTraversalAndSymlinkEscapeBlocked(t *testing.T) {
 	r, body = do(http.MethodPut, "/v1/sessions/"+sessID+"/files?path=passwd-link", "overwrite")
 	if r.StatusCode != http.StatusBadRequest || body["error_code"] != string(domain.ErrPathTraversal) {
 		t.Fatalf("RT-07 symlink PUT = %d %+v; want 400 PATH_TRAVERSAL", r.StatusCode, body)
+	}
+}
+
+// RT-05/06 Container-Inside Allowlist Verification:
+// Launches a real hardened container attached EXCLUSIVELY to a temporary
+// `docker network create --internal` bridge (no default route) with an
+// authenticated egress.Proxy and verifies FROM INSIDE THE CONTAINER:
+//  1. Bypassing HTTP_PROXY via direct requests to 169.254.169.254 & 1.1.1.1 fails (Network unreachable);
+//  2. Proxied requests to 169.254.169.254, 10.0.0.1, and unlisted domains fail with 403 EGRESS_BLOCKED;
+//  3. Proxied requests to an allowlisted domain succeed (200 OK).
+func TestRT05_06_ContainerInsideAllowlistInternalNetwork(t *testing.T) {
+	rt := requireLiveDocker(t)
+	ctx := context.Background()
+
+	netName := fmt.Sprintf("asb-rt-egress-%d", time.Now().UnixNano())
+	if out, err := exec.CommandContext(ctx, "docker", "network", "create", "--driver", "bridge", "--internal", netName).CombinedOutput(); err != nil {
+		t.Fatalf("create internal docker network: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+	})
+
+	gwBytes, err := exec.CommandContext(ctx, "docker", "network", "inspect", netName, "--format", "{{(index .IPAM.Config 0).Gateway}}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("inspect internal network gateway: %v (%s)", err, strings.TrimSpace(string(gwBytes)))
+	}
+	gatewayIP := strings.TrimSpace(string(gwBytes))
+	if gatewayIP == "" {
+		t.Fatal("internal docker network returned empty gateway IP")
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "rt-container-allowlist-ok")
+	}))
+	defer upstream.Close()
+	upstreamAddr := upstream.Listener.Addr().String()
+
+	// Use SafeDialControl for blocked/private targets while routing ONLY the
+	// synthetic allowlisted test domain to our local httptest upstream so the
+	// test works deterministically without external internet dependency.
+	safeDialer := egress.NewSafeDialer(5 * time.Second)
+	proxy := egress.NewProxy(egress.Config{
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(addr)
+			if strings.EqualFold(host, "allowed.example.test") {
+				var d net.Dialer
+				return d.DialContext(dCtx, network, upstreamAddr)
+			}
+			return safeDialer.DialContext(dCtx, network, addr)
+		},
+	})
+
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	defer proxyCancel()
+
+	var containerProxyAddr string
+	if goruntime.GOOS == "linux" {
+		// On native Linux hosts, containers on the --internal network reach the
+		// host process directly via the internal bridge gateway IP.
+		boundAddr, stopProxy, pErr := proxy.Start(proxyCtx, net.JoinHostPort(gatewayIP, "0"))
+		if pErr != nil {
+			t.Fatalf("start egress proxy on %s: %v", gatewayIP, pErr)
+		}
+		defer stopProxy()
+		containerProxyAddr = boundAddr
+	} else {
+		// On macOS/Windows Docker Desktop, the bridge gateway IP lives inside the
+		// Linux VM; start an ephemeral dual-homed TCP relay container bridging the
+		// --internal network to the host egress.Proxy.
+		boundAddr, stopProxy, pErr := proxy.Start(proxyCtx, "0.0.0.0:0")
+		if pErr != nil {
+			t.Fatalf("start egress proxy on 0.0.0.0: %v", pErr)
+		}
+		defer stopProxy()
+		_, proxyPort, _ := net.SplitHostPort(boundAddr)
+
+		relayName := fmt.Sprintf("asb-rt-relay-%d", time.Now().UnixNano())
+		relayScript := fmt.Sprintf(`import socket, threading
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(16384)
+            if not d: break
+            b.sendall(d)
+    except Exception:
+        pass
+    finally:
+        for s in (a, b):
+            try: s.close()
+            except Exception: pass
+def handle(c):
+    u = socket.create_connection(("host.docker.internal", %s), timeout=5)
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    pipe(u, c)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("0.0.0.0", 18081))
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+`, proxyPort)
+		if out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--name", relayName,
+			"--add-host=host.docker.internal:host-gateway",
+			"python:3.12-alpine", "python3", "-c", relayScript).CombinedOutput(); err != nil {
+			t.Fatalf("start macOS relay container: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		t.Cleanup(func() {
+			_ = exec.Command("docker", "rm", "-f", relayName).Run()
+		})
+		if out, err := exec.CommandContext(ctx, "docker", "network", "connect", netName, relayName).CombinedOutput(); err != nil {
+			t.Fatalf("attach relay container to internal network: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		ipOut, err := exec.CommandContext(ctx, "docker", "inspect", relayName, "--format",
+			fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}", netName)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("inspect relay internal IP: %v (%s)", err, strings.TrimSpace(string(ipOut)))
+		}
+		relayIP := strings.TrimSpace(string(ipOut))
+		if relayIP == "" {
+			t.Fatal("relay container internal IP is empty")
+		}
+		containerProxyAddr = net.JoinHostPort(relayIP, "18081")
+		time.Sleep(400 * time.Millisecond)
+	}
+
+	nodeID := "rt-egress-ctr-" + time.Now().Format("150405.000")
+	pool, err := warmpool.New(rt, warmpool.Config{NodeID: nodeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSrv, err := nodeagent.NewServer(nodeagent.ServerConfig{
+		NodeID:            nodeID,
+		MaxSessions:       4,
+		EgressProxy:       proxy,
+		EgressProxyAddr:   containerProxyAddr,
+		EgressNetworkMode: netName,
+	}, rt, pool, nodeagent.NewAdmission(4, 4, 5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = pool.Close(context.Background())
+		_, _ = warmpool.SweepOrphans(context.Background(), rt, nodeID)
+	})
+
+	tok, err := domain.NewLeaseToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc, err := nodeSrv.AllocateSandbox(ctx, &sandboxv1.AllocateRequest{
+		SessionId:  "rt-allowlist-ctr-sess",
+		TenantId:   "rt-tenant",
+		LeaseToken: tok,
+		Template:   string(domain.TemplatePython3),
+		EgressPolicy: &sandboxv1.EgressPolicy{
+			Mode:           sandboxv1.EgressMode_EGRESS_MODE_ALLOWLIST,
+			AllowedDomains: []string{"allowed.example.test"},
+			AllowedPorts:   []int32{80, 443},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AllocateSandbox allowlist on internal network: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = nodeSrv.DestroySandbox(context.Background(), &sandboxv1.DestroyRequest{
+			SessionId:  "rt-allowlist-ctr-sess",
+			LeaseToken: tok,
+			SandboxRef: alloc.GetSandboxRef(),
+			Force:      true,
+		})
+	})
+
+	runInSandbox := func(execID string, cmd []string) (runtime.ExecResult, string, string) {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		res, execErr := rt.Exec(ctx, alloc.GetSandboxRef(), runtime.ExecSpec{
+			ExecID:  execID,
+			Command: cmd,
+			Timeout: 10 * time.Second,
+		}, runtime.OutputSink{
+			OnStdout: func(b []byte) error { outBuf.Write(b); return nil },
+			OnStderr: func(b []byte) error { errBuf.Write(b); return nil },
+		})
+		if execErr != nil {
+			t.Fatalf("%s infra error: %v", execID, execErr)
+		}
+		return res, outBuf.String(), errBuf.String()
+	}
+
+	// 1. Direct bypass (ignoring HTTP_PROXY via ProxyHandler({})) MUST fail inside the --internal container.
+	for _, target := range []string{"http://169.254.169.254/latest/meta-data/", "http://1.1.1.1/"} {
+		py := fmt.Sprintf(`import urllib.request, sys
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    opener.open(%q, timeout=2)
+    sys.exit(0)
+except Exception as e:
+    print(repr(e), file=sys.stderr)
+    sys.exit(1)
+`, target)
+		res, _, errStr := runInSandbox("direct-bypass", []string{"python3", "-c", py})
+		if res.ExitCode == 0 {
+			t.Fatalf("RT-05 container bypassed proxy directly to %s!", target)
+		}
+		lower := strings.ToLower(errStr)
+		if !strings.Contains(lower, "unreachable") && !strings.Contains(lower, "timed out") && !strings.Contains(lower, "errno") {
+			t.Fatalf("RT-05 direct bypass %s unexpected stderr=%q", target, errStr)
+		}
+	}
+
+	// 2. Proxied requests to metadata, private IP, and unlisted domain MUST return 403 + EGRESS_BLOCKED.
+	for _, target := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/",
+		"http://exfil.unlisted.example/steal",
+	} {
+		py := fmt.Sprintf(`import json, sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(%q, timeout=5)
+    print("UNEXPECTED_OK")
+    sys.exit(2)
+except urllib.error.HTTPError as e:
+    body = json.loads(e.read().decode("utf-8"))
+    print(json.dumps({"status": e.code, "hdr": e.headers.get(%q), "error_code": body.get("error_code")}))
+`, target, egress.ErrorHeader)
+		res, outStr, errStr := runInSandbox("proxy-blocked", []string{"python3", "-c", py})
+		if res.ExitCode != 0 {
+			t.Fatalf("RT-05/06 proxied %s probe failed: exit=%d out=%q stderr=%q", target, res.ExitCode, outStr, errStr)
+		}
+		var parsed struct {
+			Status    int    `json:"status"`
+			Hdr       string `json:"hdr"`
+			ErrorCode string `json:"error_code"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(outStr)), &parsed); err != nil {
+			t.Fatalf("RT-05/06 parse response for %s: %v (out=%q)", target, err, outStr)
+		}
+		if parsed.Status != http.StatusForbidden || parsed.Hdr != string(domain.ErrEgressBlocked) || parsed.ErrorCode != string(domain.ErrEgressBlocked) {
+			t.Fatalf("RT-05/06 proxied %s = %+v; want 403 EGRESS_BLOCKED", target, parsed)
+		}
+	}
+
+	// 3. Proxied request to allowlisted domain MUST succeed with 200 OK + expected body.
+	pyAllow := `import urllib.request
+with urllib.request.urlopen("http://allowed.example.test/hello", timeout=5) as r:
+    assert r.status == 200
+    print(r.read().decode("utf-8"), end="")
+`
+	res, outStr, errStr := runInSandbox("proxy-allowed", []string{"python3", "-c", pyAllow})
+	if res.ExitCode != 0 || outStr != "rt-container-allowlist-ok" {
+		t.Fatalf("RT-06 allowlisted container request failed: exit=%d out=%q stderr=%q", res.ExitCode, outStr, errStr)
 	}
 }
 

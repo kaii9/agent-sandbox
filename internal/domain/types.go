@@ -266,6 +266,7 @@ type Session struct {
 	LeaseExpiresAt *time.Time    `json:"lease_expires_at,omitempty"`
 	EgressPolicy   EgressPolicy  `json:"egress_policy"`
 	SnapshotKey    string        `json:"snapshot_key,omitempty"`
+	SnapshotSHA256 string        `json:"snapshot_sha256,omitempty"`
 	ColdStartMS    int64         `json:"cold_start_ms"`
 	Source         SessionSource `json:"source,omitempty"`
 	IdleTimeoutSec int           `json:"idle_timeout_sec"`
@@ -292,12 +293,12 @@ type ExecRun struct {
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 }
 
-// IdempotencyRecord persists an idempotent request fingerprint and response payload.
+// IdempotencyRecord persists an idempotent request fingerprint bound to a
+// session_id. Replay always reads authoritative live state from `sessions`.
 type IdempotencyRecord struct {
 	TenantID       string    `json:"tenant_id"`
 	IdempotencyKey string    `json:"idempotency_key"`
 	RequestHash    string    `json:"request_hash"`
 	SessionID      string    `json:"session_id"`
-	ResponseJSON   []byte    `json:"response_json,omitempty"`
 	ExpiresAt      time.Time `json:"expires_at"`
 }

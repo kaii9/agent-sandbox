@@ -1,0 +1,22 @@
+# Optional RuntimeClass for future Pod-per-Sandbox execution mode.
+#
+# Architectural note:
+# In v1.x, the `sandbox-node` DaemonSet (deploy/k8s/base/sandbox-node-daemonset.yaml)
+# manages gVisor sandboxes via the node's Docker Engine socket (`--runtime=runsc`)
+# with an in-process sharded Warm Pool, so the DaemonSet pod itself does NOT use
+# `runtimeClassName: gvisor`. Apply this optional manifest only when scheduling
+# Kubernetes-native Pod-per-Sandbox workloads directly on containerd+runsc nodes.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/part-of: agent-sandbox
+handler: runsc
+scheduling:
+  nodeSelector:
+    sandbox.agent-sandbox.io/gvisor: "true"
+overhead:
+  podFixed:
+    cpu: 100m
+    memory: 128Mi

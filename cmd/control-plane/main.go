@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -137,6 +138,12 @@ func main() {
 		HeartbeatTimeout: cfg.HeartbeatTimeout,
 		ServiceToken:     cfg.NodeServiceToken,
 	})
+	initSyncCtx, initSyncCancel := context.WithTimeout(ctx, 5*time.Second)
+	if syncErr := sched.SyncFromStore(initSyncCtx); syncErr != nil {
+		slog.Warn("initial scheduler node sync from store failed", "error", syncErr)
+	}
+	initSyncCancel()
+	go sched.RunNodeSyncLoop(ctx, 2*time.Second)
 	clientPool := scheduler.NewNodeClientPool(cfg.NodeServiceToken, grpcClientTLS...)
 	defer clientPool.Close()
 
@@ -161,11 +168,25 @@ func main() {
 	scav := scheduler.NewScavenger(st, sched, clientPool, sessionQuota, metrics)
 	go scav.Run(ctx, cfg.ScavengerInterval)
 
-	// Start Metrics & Probe server.
+	// Start Metrics & Probe server with a leading draining check so /readyz
+	// flips to 503 BEFORE ShutdownDrainDelay while the probe server stays up.
+	var draining atomic.Bool
+	stopProbe := func() {}
 	if cfg.MetricsAddr != "" {
-		mux := telemetry.NewProbeMux(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), probeChecks...)
-		if _, err := telemetry.Bind(ctx, cfg.MetricsAddr, mux, cancel); err != nil {
-			slog.Error("bind metrics server failed", "error", err)
+		checks := append([]telemetry.ProbeCheck{{
+			Name: "draining",
+			Check: func(context.Context) error {
+				if draining.Load() {
+					return errors.New("control-plane shutting down")
+				}
+				return nil
+			},
+		}}, probeChecks...)
+		mux := telemetry.NewProbeMux(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), checks...)
+		var bindErr error
+		_, stopProbe, bindErr = telemetry.Bind(cfg.MetricsAddr, mux, cancel)
+		if bindErr != nil {
+			slog.Error("bind metrics server failed", "error", bindErr)
 			os.Exit(1)
 		}
 	}
@@ -205,10 +226,14 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	slog.Info("control-plane shutting down", "grace", cfg.ShutdownGrace)
+	slog.Info("control-plane draining", "drain_delay", cfg.ShutdownDrainDelay, "grace", cfg.ShutdownGrace)
+	// Step 1: Flip /readyz -> 503 so load balancers stop routing new traffic.
+	draining.Store(true)
+	// Step 2: Wait for LB / kube-proxy endpoint removal before closing listeners.
 	if cfg.ShutdownDrainDelay > 0 {
 		time.Sleep(cfg.ShutdownDrainDelay)
 	}
+	// Step 3: Gracefully close HTTP/SSE and gRPC servers.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace)
 	defer shutdownCancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
@@ -220,5 +245,7 @@ func main() {
 		grpcSrv.Stop()
 		<-grpcDone
 	}
+	// Step 4: Shut down metrics/probe server last.
+	stopProbe()
 	slog.Info("control-plane shutdown complete")
 }

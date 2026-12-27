@@ -40,6 +40,11 @@ data:
   MINIO_ENDPOINT: "minio.agent-sandbox.svc.cluster.local:9000"
   MINIO_BUCKET: "agent-sandbox-snapshots"
   MINIO_USE_SSL: "false"
+  # Fail-closed default: allowlist egress sessions require an isolated Docker --internal
+  # network created on each node (see deploy/linux-host/setup-egress-network.sh).
+  # Override SANDBOX_EGRESS_NETWORK, SANDBOX_EGRESS_LISTEN_ADDR, and
+  # SANDBOX_EGRESS_ADVERTISE_ADDR in an overlay to enable allowlist egress mode.
+  SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE: "false"
   SHUTDOWN_GRACE: "45s"
   SHUTDOWN_DRAIN_DELAY: "5s"
   LOG_FORMAT: "json"

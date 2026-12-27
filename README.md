@@ -12,11 +12,17 @@ Production-grade multi-tenant AI Agent code sandbox execution plane (`module git
 
 | Dimension | Verified Result | Evidence |
 |---|---|---|
-| **Warm Pool Cold-Start Reduction** | Pure Acquire **P50 `0.00ms` / P99 `0.01ms`** (vs Cold `runsc` `151.23ms / 1961.20ms`); Acquire + first `python3` Exec **P50 `39.43ms` / P99 `52.75ms`** (**4.55×** speedup) | [coldstart-report.md](docs/benchmarks/coldstart-report.md) |
-| **Security Isolation (`runsc` Redteam)** | **7/7 PASS (`3.999s`)** on Linux `7.0.0-1022-gcp` + `runsc release-20261226.0`: Fork Bomb (`PIDS_EXHAUSTED`), Memory Bomb (`OOM_KILLED`), tmpfs Quota (`ENOSPC`), Read-Only Rootfs (`EROFS`), SSRF/DNS-Rebinding (`EGRESS_BLOCKED`), Egress Allowlist, Symlink/Path Traversal (`PATH_TRAVERSAL`) | [tests/redteam/redteam_test.go](tests/redteam/redteam_test.go) |
-| **Go Runtime `pprof` Optimization** | 3 hot-path fixes (pooled zero-alloc SSE encoder, zero-copy gRPC chunk send, single-pass `O(N)` scheduler scan) cut `pprof -alloc_space` by **`-53.3%`** (`495.63 MB → 231.31 MB`) and boosted SSE chunk throughput **3.8×** (`0 allocs/op`) | [runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md) |
-| **200-Session Multi-Node `runsc` Load** | **200/200** concurrent active `runsc` sessions (**600/600** live SSE execs, **`0` create/exec errors**) evenly balanced `100/100` across 2 × GCP `n2-standard-4`; SSE disconnect kills sandbox PGID in **`116.36ms`**; 50 MiB flood capped at 64 KiB with **`0.08 MiB`** post-GC heap delta | [runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md) |
-| **Fault Tolerance & Native MCP** | Cross-node mTLS 1.3 `kill -9` verified: PG `nodes.status → OFFLINE`, sessions `→ DESTROYED`, restart sweeps all 8 orphan containers `→ READY`; native `/mcp` (5 typed tools) + zero-dep `CGO_ENABLED=0` CLI + live Agent self-healing & Pause/Resume loop | [agent-mcp-e2e-trace.md](docs/demos/agent-mcp-e2e-trace.md) |
+| **Warm Pool Cold-Start Reduction** | Pure Acquire **P50 `0.00ms` / P99 `0.01ms`** (vs Cold `runsc` `151.23ms / 1961.20ms`); Acquire + first `python3` Exec **P50 `39.43ms` / P99 `52.75ms`** (**4.55×** speedup) on `n2-standard-4` (`Linux 7.0.0-1022-gcp`, `runsc release-20261226.0`, baseline commit `288cfdc`) | [coldstart-report.md](docs/benchmarks/coldstart-report.md) |
+| **Security Isolation (`runsc` Redteam)** | **8/8 PASS (`18.116s`)** on real Linux `runsc` (`n2-standard-4`, `Linux 7.0.0-1022-gcp`, `Docker 29.10.2`, `runsc release-20261226.0`): Fork Bomb (`PIDS_EXHAUSTED`), Memory Bomb (`OOM_KILLED`), tmpfs Quota (`ENOSPC`), Read-Only Rootfs (`EROFS`), SSRF/DNS-Rebinding (`EGRESS_BLOCKED`), Egress Allowlist, Symlink/Path Traversal (`PATH_TRAVERSAL`), and **container-inside `--internal` network bypass + proxy allowlist** (`172.20.0.1` gateway) | [v1.1-verification-report.md](docs/benchmarks/v1.1-verification-report.md) |
+| **200-Session Multi-Node `runsc` Load** | **200/200** concurrent active `runsc` sessions (**600/600** live SSE execs, **`0` create/exec errors**) evenly balanced `100/100` across 2 × GCP `n2-standard-4` (commit `288cfdc`); SSE disconnect kills sandbox PGID in **`116.36ms`**; 50 MiB flood capped at 64 KiB with **`0.08 MiB`** post-GC heap delta | [runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md) |
+| **Multi-Replica, Seccomp, SHA-256 & Fault Recovery** | Live `kill -9` on `gcp-node-2` (`288cfdc`): PG `nodes.status → OFFLINE`, 4 orphaned sessions `→ DESTROYED`, restart swept 8 orphans `→ READY`. **v1.1 Linux `runsc` live verification**: 2-replica CP scheduling via PG `SyncFromStore`, inline `seccomp-sandbox.json` (`runsc` + `runc`), `--internal` Egress allowlist, PG `002_snapshot_sha256.sql` Pause/Resume, real `/proc` CPU/Mem heartbeat (`2.76% / 6.42%`), and `/readyz` `200 → 503` drain-first shutdown (`exit 0`, `0` leaked containers) | [v1.1-verification-report.md](docs/benchmarks/v1.1-verification-report.md) / [runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md) |
+
+## Local Profiling & Deterministic Protocol Verification
+
+| Dimension | Verified Result & Scope | Evidence |
+|---|---|---|
+| **Go Runtime `pprof` Optimization** | Controlled Apple M1 Pro (`FakeRuntime`, 220 concurrent sessions) Before/After: 3 hot-path fixes cut `pprof -alloc_space` by **`-53.3%`** (`495.63 MB → 231.31 MB`) and boosted SSE chunk write throughput **3.8×** (`0 allocs/op`) | [runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md) |
+| **Deterministic MCP E2E Self-Healing Trace** | Archived 9-step Streamable HTTP `/mcp` + MinIO Pause/Resume transcript captured on local macOS Docker Desktop (`runc`, `python:3.12-alpine`); the identical `TestM4DockerAgentSelfHealingMCPLoop` integration test also passed on Linux `runsc` (`2.31s`, commit `288cfdc`) | [agent-mcp-e2e-trace.md](docs/demos/agent-mcp-e2e-trace.md) |
 
 ## System Architecture
 
@@ -28,27 +34,31 @@ flowchart LR
     CP -->|"mTLS 1.3 gRPC (Heartbeat / Allocate / ExecStream)"| Node["Sandbox Node (cmd/sandbox-node)"]
     Node -->|"Sharded Warm Pool + Orphan Sweeper"| WP["gVisor (runsc) + cgroup v2"]
     WP -->|"ReadOnly Rootfs + NonRoot 65532 + /workspace"| SB["Isolated Sandbox PGID"]
-    SB -->|"Per-Session Proxy Auth (Allowlist Only)"| Egress["Egress Proxy (net.Dialer.Control Anti-SSRF)"]
+    SB -->|"--internal Network + Per-Session Proxy Auth"| Egress["Egress Proxy (net.Dialer.Control Anti-SSRF)"]
     Node -->|"Streaming tar.zst Snapshots (Pause/Resume)"| MinIO[("MinIO / S3")]
 ```
 
-## Milestones M0–M5 Summary
+## Milestones M0–M5 & v1.1 Production Hardening
 
-- **M0**: Repository foundation, internal Control Plane ↔ Node gRPC contract (`node.proto`), mTLS 1.3 (`rpcsecurity`), OTel/Prometheus/loopback `pprof` (`telemetry`, `debugserver`), PostgreSQL migrations + Lease CAS state machine (`store`), and `SandboxRuntime` interface + `FakeRuntime`.
-- **M1**: Zero-SDK Docker Engine HTTP/Unix-socket API runtime driver (`internal/runtime/docker`) supporting configurable `runsc` | `runc` (including gVisor `OOM_KILLED` exit-128 & `PIDS_EXHAUSTED` detection), per-template sharded Warm Pool with bounded cold-start fallback & startup/shutdown orphan sweeping (`internal/runtime/warmpool`), node admission/drain (`internal/nodeagent`), Linux `runsc` installer (`deploy/linux-host/install-gvisor.sh`), cold-start benchmark harness (`tests/bench/coldstart`), and ADRs 001–002.
-- **M2**: Warm-Pool-first Control Plane scheduler + Lease Scavenger with persistent `OFFLINE` node state transitions (`internal/scheduler`), bounded streaming output cap + `sync.Pool` chunk buffers (`internal/stream`), strict workspace path/size guards (`internal/workspace`), Redis Lua RPM token bucket + ZSET active session quota (`internal/ratelimit`), full `SandboxNodeService` gRPC server (`internal/nodeagent`), and `chi` HTTP + SSE Control Plane API (`internal/controlapi`).
-- **M3**: Controlled HTTP/HTTPS CONNECT Egress proxy with `net.Dialer.Control` anti-SSRF/DNS-Rebinding IP guard (`internal/egress`), streaming MinIO `PutStream`/`GetStream` (`internal/objectstore`), streaming `tar.zst` snapshots with Zip/Tar Bomb guards (`internal/workspace/archive.go`), `POST /v1/sessions/{id}/pause` & `/resume` with failure rollback, **7/7 automated redteam suite verified under live gVisor (`runsc`)** (`tests/redteam/`), and ADR-003.
-- **M4**: Native MCP Streamable HTTP Server (`/mcp`, 5 typed tools via official `github.com/modelcontextprotocol/go-sdk`, `internal/mcpserver`), pure stdlib zero-dependency `CGO_ENABLED=0` `cmd/sandbox-cli` with 5-platform cross-builds, and live Agent self-healing + Pause/Resume e2e trace ([docs/demos/agent-mcp-e2e-trace.md](docs/demos/agent-mcp-e2e-trace.md)).
-- **M5**: Go Runtime `pprof`/`trace` profiling & 3 hot-path optimizations ([docs/benchmarks/runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md)), 200-session multi-node `runsc` validation, cross-node mTLS 1.3 `kill -9` chaos verification, Kubernetes Kustomize manifests with `RuntimeClass: gvisor`, PDB, and default-deny `NetworkPolicy` ([deploy/k8s/base/](deploy/k8s/base/)), distroless multi-stage Dockerfiles ([deploy/docker/](deploy/docker/)), and Linux runner ([deploy/linux-host/deploy-stack.sh](deploy/linux-host/deploy-stack.sh)).
+- **M0–M5 Core Plane (`v1.0.0`, baseline commit `288cfdc`)**: Full Control Plane (`chi` HTTP/SSE, `/mcp` 5 typed tools, PG 8-state Lease CAS, Redis Lua RPM & ZSET quota, Warm-Pool-first scheduler, Lease Scavenger), Execution Plane (zero-SDK Docker/gVisor `runsc` driver, sharded Warm Pool, anti-SSRF Egress proxy, streaming MinIO `tar.zst` Pause/Resume, mTLS 1.3 gRPC), zero-dependency `CGO_ENABLED=0` 5-platform CLI, Go Runtime `pprof` optimizations, ADRs 001–003, Kustomize manifests, and distroless Dockerfiles.
+- **v1.1 Production Hardening**:
+  - **Fail-Closed Allowlist Egress**: Refuses `bridge`/`default`/`host` fallback unless explicitly opted in for local dev; adds `deploy/linux-host/setup-egress-network.sh` (`--internal` network) and live container-inside bypass + proxy redteam test (`TestRT05_06_ContainerInsideAllowlistInternalNetwork`).
+  - **Docker REST API Inline Seccomp**: `resolveSeccompOption` reads, validates, and compacts seccomp JSON files (or inline JSON / `unconfined`) to match Docker Engine API requirements; verified with real `seccomp-sandbox.json` container execution.
+  - **Multi-Replica Control Plane Sync**: `Scheduler.SyncFromStore`, `RunNodeSyncLoop`, and `LookupNodeCtx` synchronize heartbeats and peer `OFFLINE` transitions across replicas via `store.ListNodes`.
+  - **Explicit Node Advertise Address & K8s DaemonSet Hardening**: `SANDBOX_NODE_ADVERTISE_ADDR` required when binding wildcards with a Control Plane; K8s DaemonSet injects `$(POD_IP):8091`, mounts `seccomp-sandbox.json` from ConfigMap (`seccomp-configmap.yaml`), sets non-root `supplementalGroups`, and moves `runtimeclass-gvisor.yaml` to `deploy/k8s/optional/`.
+  - **Unified `controlapi` Orchestration & Full Protection**: Deduplicated HTTP + MCP orchestration (`internal/controlapi/service.go`), extended RPM rate-limiting to Exec/Files/Pause/Resume & MCP tools, added lease+quota renewal to `PutFile`/`GetFile`, and retained `DESTROYING` for Scavenger retry when an online node fails `DestroySandbox`.
+  - **End-to-End Snapshot SHA-256 & Idempotency Hygiene**: Migration `002_snapshot_sha256.sql` persists `sessions.snapshot_sha256` (verified on `Resume` via `ExpectedSha256`), drops dead `response_json`, releases `Idempotency-Key` on creation failure, and returns `409 IDEMPOTENCY_CONFLICT` on in-flight `CREATING` collisions.
+  - **Drain-First `/readyz` Shutdown, Real Host Metrics & 50-Stream Chaos**: Decoupled probe server stop from service `ctx` so `/readyz` flips to `503` during `ShutdownDrainDelay`; added Linux `/proc/stat` & `/proc/meminfo` heartbeat sampling + `ReconcileWarmPool` directive handling; scaled `Chaos-2` bulk SSE disconnect test to 50 simultaneous streams; expanded CI with Redis 7 + MinIO integration jobs.
 
 ## Documentation & Architecture Decisions
 
 - [ADR-001: Runtime Isolation — gVisor vs DinD vs Firecracker](docs/adr/001-runtime-isolation-gvisor-vs-dind-firecracker.md)
 - [ADR-002: Warm Pool Sharding & Lease Fencing](docs/adr/002-warm-pool-and-lease-fencing.md)
-- [ADR-003: Controlled Egress Anti-SSRF & Streaming Backpressure](docs/adr/003-egress-ssrf-and-streaming-backpressure.md)
-- [Cold-Start vs Warm Pool Benchmark Report (Verified Linux `runsc`)](docs/benchmarks/coldstart-report.md)
-- [Go Runtime Profiling & Multi-Node Linux `runsc` Load Report](docs/benchmarks/runtime-profiling-report.md)
-- [Live Agent MCP E2E Self-Healing & Pause/Resume Trace](docs/demos/agent-mcp-e2e-trace.md)
+- [ADR-003: Controlled Egress Anti-SSRF, Streaming Backpressure & File TOCTOU Boundaries](docs/adr/003-egress-ssrf-and-streaming-backpressure.md)
+- [Cold-Start vs Warm Pool Benchmark Report (Verified Linux `runsc`, `288cfdc`)](docs/benchmarks/coldstart-report.md)
+- [Go Runtime Profiling & Multi-Node Linux `runsc` Load Report (`288cfdc`)](docs/benchmarks/runtime-profiling-report.md)
+- [v1.1 Live Linux (`runsc`) Verification Report (8/8 Redteam, Multi-Replica, Seccomp, SHA-256, `/proc`, `/readyz` Drain)](docs/benchmarks/v1.1-verification-report.md)
+- [Deterministic MCP E2E Self-Healing Trace (Local `runc` Capture)](docs/demos/agent-mcp-e2e-trace.md)
 
 ## Quick Commands
 
@@ -58,30 +68,29 @@ make fmt-check             # Verify gofmt formatting
 make vet                   # Run go vet (including -tags integration)
 make test-race             # Run all unit + integration + chaos tests with -race
 make test-docker           # Run live Docker (runc or TEST_DOCKER_OCI_RUNTIME=runsc) integration tests
-make redteam               # Run 7-case automated redteam security suite (RT-01..RT-07)
-make chaos                 # Run M5 chaos suite (node crash, bulk SSE disconnect, Redis outage)
+make redteam               # Run 8-case automated redteam security suite (RT-01..RT-07 + internal allowlist)
+make chaos                 # Run M5 chaos suite (node crash, 50-stream bulk SSE disconnect, Redis outage)
 make bench-coldstart-local # Run cold-start vs Warm Pool harness (BENCH_RUNTIME=runsc on Linux)
 make bench-streaming       # Run 220-session streaming SSE load bench (FakeRuntime or --endpoint)
 bash scripts/collect-pprof-trace.sh # Capture cpu/allocs/heap/mutex/trace profiles
 make build                 # Build control-plane, sandbox-node, and CGO_ENABLED=0 sandbox-cli
 make build-cli-all         # Cross-compile CGO_ENABLED=0 sandbox-cli for 5 OS/Arch targets
-bash scripts/demo-agent-mcp-loop.sh # Run live Agent MCP self-healing + Pause/Resume loop
+bash scripts/demo-agent-mcp-loop.sh # Run deterministic Agent MCP self-healing + Pause/Resume loop
 make compose-config        # Validate local dev dependency stack (PG + Redis + MinIO + Prom + Grafana)
 make k8s-validate          # Validate Kubernetes Kustomize manifests (deploy/k8s/base)
 ```
 
-## Verification Matrix (Real Linux `runsc` + Local macOS)
+## Verification Matrix (Real Linux `runsc` Baseline `288cfdc` + v1.1 Live Linux `runsc` Verification)
 
 | Capability / Gate | Verification Status | Verified Environment / Evidence |
 |---|---|---|
-| Protobuf/gRPC contract (`node.proto`) & mTLS 1.3 handshake | **VERIFIED** | macOS + 2-node GCP Linux cluster (`10.140.0.2` ↔ `10.140.0.3`) |
-| Session 8-state machine, Lease CAS, Node `OFFLINE` persistence | **VERIFIED** | `MemoryStore` + live PostgreSQL 16 (`TestPostgresStoreConformance` 5/5) + live `kill -9` |
-| Redis Lua RPM token bucket & ZSET active session quota | **VERIFIED** | `Memory` + live Redis 7 (`TestRedisTokenBucketAndActiveSessionQuota`) |
-| OTel tracing, Prometheus metrics, loopback `pprof` | **VERIFIED** | Unit tests + live GCP `127.0.0.1:6060/6061` `pprof`/`trace` capture |
-| `deploy/linux-host/install-gvisor.sh` (`gvisor.tar.zstd` + SHA-512) | **VERIFIED** | Live execution on `sandbox-node-2` (`Linux 7.0.0-1022-gcp`, `runsc release-20261226.0`) |
-| **7/7 Redteam suite (`RT-01..RT-07`) under real gVisor (`runsc`)** | **VERIFIED (7/7 PASS)** | `sandbox-node-2` (`runsc release-20261226.0`, Docker `29.10.2`, cgroup v2, 3.999s) |
-| Full integration suite (PG16 + Redis7 + MinIO + `runsc` + MCP Agent loop) | **VERIFIED (100% PASS)** | `sandbox-cp-node1` (`TEST_DOCKER_OCI_RUNTIME=runsc -tags integration -race`) |
-| **Cold-start vs Warm Pool P50/P99 (`runsc`, 30 iterations)** | **VERIFIED (`PASS`)** | `python3`: Warm Acquire `0.00ms P50 / 0.01ms P99` (vs Cold `151.23ms / 1961.20ms`); Warm+Exec `39.43ms P50 / 52.75ms P99` ([coldstart-report.md](docs/benchmarks/coldstart-report.md)) |
-| **Go Runtime `pprof` optimizations & 200-session `runsc` streaming load** | **VERIFIED** | Local Before/After `-53.3%` allocs; 2-node GCP `200/200` `runsc` sessions, `600/600` SSE execs, `0` errors ([runtime-profiling-report.md](docs/benchmarks/runtime-profiling-report.md)) |
-| Cross-node mTLS 1.3 `kill -9` -> `nodes.status=OFFLINE`, sessions `DESTROYED`, restart orphan sweep & `READY` | **VERIFIED** | Live 2-node GCP cluster (`gcp-node-2` killed -> `OFFLINE`, 4 sessions `DESTROYED`, restart swept 8 orphans -> `READY`) |
-| Distroless Dockerfiles & Kubernetes Kustomize manifests (`RuntimeClass`, PDB, `NetworkPolicy`) | Render Verified / Cluster Apply `PENDING_LINUX_HOST` | `kubectl kustomize deploy/k8s/base` clean; live K8s cluster apply deferred until K8s cluster is provisioned |
+| Protobuf/gRPC contract (`node.proto`) & mTLS 1.3 handshake | **VERIFIED** | macOS + 2-node GCP Linux cluster (`288cfdc`) + v1.1 Linux host (`sandbox-v11-verify`) |
+| Session 8-state machine, Lease CAS, Node `OFFLINE`, `002_snapshot_sha256.sql` | **VERIFIED (Linux PG16)** | Live PG16 on `sandbox-v11-verify`: `TestPostgresStoreConformance` PASS (`1.880s`), `schema_migrations=[1,2]`, 64-hex `snapshot_sha256` persisted & verified on Resume |
+| Redis Lua RPM token bucket & ZSET active session quota | **VERIFIED (Linux Redis 7)** | Live Redis 7 on `sandbox-v11-verify`: `TestRedisTokenBucketAndActiveSessionQuota` PASS (`1.045s`) + live multi-replica CP |
+| MinIO streaming `PutStream`/`GetStream` & forged-snapshot SHA-256 rejection | **VERIFIED (Linux MinIO + `runsc`)** | Live MinIO + `runsc`: `TestMinIOStreamingPutGetDelete` (`1.083s`), `TestM3DockerMinIOPauseResumeSHA256` (`0.84s`), `TestM3ResumeDetectsCorruptedSnapshotSHA256AndRollsBackToPaused` (`0.12s`), `TestM4DockerAgentSelfHealingMCPLoop` (`2.46s`) |
+| `deploy/linux-host/install-gvisor.sh` & `setup-egress-network.sh` | **VERIFIED (Fresh Ubuntu 24.04.5)** | Fresh execution on `sandbox-v11-verify` (`Linux 7.0.0-1022-gcp`, `Docker 29.10.2`, `runsc release-20261226.0`); `--internal` bridge `agent-sandbox-egress` (`172.19.0.1`) |
+| **Redteam suite (8/8) & inline `seccomp-sandbox.json` under real `runsc`** | **VERIFIED (8/8 PASS, Real Linux `runsc`)** | `tests/redteam` **8/8 PASS** (`18.116s`, incl. `TestRT05_06_ContainerInsideAllowlistInternalNetwork` on `172.20.0.1`); `TestDockerSeccompProfileContainerStartAndExec` PASS on both `runsc` (`0.30s`) and kernel `runc` (`0.29s`) |
+| **Cold-start vs Warm Pool P50/P99 (`runsc`, 30 iterations)** | **VERIFIED (`288cfdc`)** | `python3`: Warm Acquire `0.00ms / 0.01ms`; Warm+Exec `39.43ms / 52.75ms` ([coldstart-report.md](docs/benchmarks/coldstart-report.md)) |
+| **200-session multi-node `runsc` streaming load & mTLS `kill -9`** | **VERIFIED (`288cfdc`)** | 2 × GCP `n2-standard-4`: `200/200` sessions, `600/600` SSE execs, `0` errors; `kill -9` `→ OFFLINE` + 8 orphan sweep `→ READY` |
+| v1.1 Multi-Replica CP Sync, Linux `/proc` CPU/Mem Heartbeat & `/readyz` Drain-First Shutdown | **VERIFIED (Live Linux `runsc`)** | `CP2` (no direct node heartbeat) scheduled & executed `allowlist` `runsc` session on `node-v11-live` via PG `SyncFromStore`; PG recorded real `/proc` `cpu=2.76% / mem=6.42%`; `SIGTERM` flipped `/readyz` `200 → 503` across 3s drain before clean `exit 0` (`0` leaked containers) |
+| Distroless Dockerfiles & Kustomize manifests (`deploy/k8s/base`, optional `RuntimeClass`) | Render Verified / Cluster Apply `PENDING_K8S_CLUSTER` | `kubectl kustomize deploy/k8s/base` clean; live K8s cluster apply deferred until K8s cluster is provisioned |

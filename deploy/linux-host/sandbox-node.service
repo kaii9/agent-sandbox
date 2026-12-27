@@ -7,9 +7,16 @@ Requires=docker.service
 Type=simple
 Environment=SANDBOX_RUNTIME=runsc
 Environment=SANDBOX_NODE_GRPC_ADDR=:8091
+# Set SANDBOX_NODE_ADVERTISE_ADDR=<node-private-ip>:8091 in /etc/agent-sandbox/node.env
+# (required when CONTROL_PLANE_GRPC_ADDR is configured with a wildcard listen address).
 Environment=SANDBOX_NODE_METRICS_ADDR=:9091
+Environment=SANDBOX_SECCOMP_PROFILE=/etc/agent-sandbox/seccomp-sandbox.json
 Environment=SANDBOX_WARMPOOL_SPEC=python3=4:8,node22=2:4,go1.25=2:4,bash-alpine=4:8
 Environment=SANDBOX_WARMPOOL_TTL=15m
+# For allowlist Egress sessions, run deploy/linux-host/setup-egress-network.sh and set
+# SANDBOX_EGRESS_NETWORK, SANDBOX_EGRESS_LISTEN_ADDR, and SANDBOX_EGRESS_ADVERTISE_ADDR
+# in /etc/agent-sandbox/node.env. Insecure bridge fallback stays disabled by default.
+Environment=SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE=false
 Environment=LOG_FORMAT=json
 EnvironmentFile=-/etc/agent-sandbox/node.env
 ExecStart=/usr/local/bin/sandbox-node

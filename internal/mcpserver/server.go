@@ -112,7 +112,7 @@ type DestroyOutput struct {
 func NewMCPServer(backend Backend, extractTenant TenantExtractor) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "agent-sandbox",
-		Version: "0.1.0",
+		Version: "1.1.0",
 	}, nil)
 
 	boolPtr := func(v bool) *bool { return &v }

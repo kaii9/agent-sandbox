@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +176,59 @@ func TestDockerHardenedContainerExecCancelWorkspaceAndSnapshot(t *testing.T) {
 	managed, err := rt.ListManaged(ctx, map[string]string{runtime.LabelNodeID: nodeID})
 	if err != nil || len(managed) != 2 {
 		t.Fatalf("ListManaged = %+v (len=%d), err=%v; want 2", managed, len(managed), err)
+	}
+}
+
+func TestDockerSeccompProfileContainerStartAndExec(t *testing.T) {
+	if os.Getenv("TEST_DOCKER_RUNTIME") != "1" {
+		t.Skip("TEST_DOCKER_RUNTIME=1 is not set; skipping live Docker seccomp integration test")
+	}
+	rtName := os.Getenv("TEST_DOCKER_OCI_RUNTIME")
+	if rtName == "" {
+		rtName = "runc"
+	}
+	profilePath, err := filepath.Abs(filepath.Join("..", "..", "..", "deploy", "linux-host", "seccomp-sandbox.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := docker.New(docker.Config{
+		RuntimeName:    rtName,
+		SeccompProfile: profilePath,
+	})
+	if err != nil {
+		t.Fatalf("docker.New with seccomp profile: %v", err)
+	}
+	ctx := context.Background()
+	if err := rt.Ping(ctx); err != nil {
+		t.Fatalf("docker ping: %v", err)
+	}
+
+	nodeID := "it-seccomp-" + time.Now().Format("150405.000")
+	handle, err := rt.Create(ctx, runtime.DefaultSandboxSpec(domain.TemplateBashAlpine, nodeID))
+	if err != nil {
+		t.Fatalf("Create with seccomp profile failed: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rt.Destroy(cleanCtx, handle.Ref)
+	})
+	if err := rt.Start(ctx, handle.Ref); err != nil {
+		t.Fatalf("Start with seccomp profile failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	res, err := rt.Exec(ctx, handle.Ref, runtime.ExecSpec{
+		ExecID:  "seccomp-smoke",
+		Command: []string{"sh", "-c", "echo seccomp-inline-json-ok && id -u"},
+		Timeout: 10 * time.Second,
+	}, runtime.OutputSink{
+		OnStdout: func(b []byte) error { out.Write(b); return nil },
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Exec under seccomp profile = %+v, err=%v", res, err)
+	}
+	if !strings.Contains(out.String(), "seccomp-inline-json-ok\n65532\n") {
+		t.Fatalf("unexpected seccomp exec output: %q", out.String())
 	}
 }

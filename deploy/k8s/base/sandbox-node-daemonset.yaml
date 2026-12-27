@@ -47,6 +47,13 @@ spec:
       nodeSelector:
         sandbox.agent-sandbox.io/gvisor: "true"
       terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Match host `docker` group GID (`getent group docker`) via Kustomize overlay
+        # so the non-root sandbox-node process can access /var/run/docker.sock.
+        supplementalGroups: [999]
       containers:
         - name: sandbox-node
           image: ghcr.io/kaii9/agent-sandbox-node:latest
@@ -64,6 +71,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SANDBOX_NODE_ADVERTISE_ADDR
+              value: "$(POD_IP):8091"
             - name: NODE_SERVICE_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -89,6 +102,11 @@ spec:
               value: control-plane.agent-sandbox.svc.cluster.local
             - name: SANDBOX_SECCOMP_PROFILE
               value: /etc/agent-sandbox/seccomp-sandbox.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests:
               cpu: 500m
@@ -123,9 +141,8 @@ spec:
             path: /var/run/docker.sock
             type: Socket
         - name: seccomp-profile
-          hostPath:
-            path: /etc/agent-sandbox
-            type: DirectoryOrCreate
+          configMap:
+            name: sandbox-seccomp-profile
         - name: mtls-certs
           secret:
             secretName: sandbox-node-mtls

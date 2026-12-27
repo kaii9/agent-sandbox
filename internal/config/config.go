@@ -177,52 +177,61 @@ type WarmTemplateSpec struct {
 
 // NodeConfig holds validated runtime configuration for cmd/sandbox-node.
 type NodeConfig struct {
-	NodeID                  string
-	GRPCAddr                string
-	MetricsAddr             string
-	ControlPlaneAddr        string
-	ServiceToken            string
-	RuntimeName             string
-	DockerHost              string
-	SeccompProfile          string
-	MaxSessions             int
-	MaxExecConcurrency      int
-	MaxConcurrentColdStarts int
-	MaxColdStartWaiters     int
-	HeartbeatInterval       time.Duration
-	WarmPoolTemplates       []WarmTemplateSpec
-	WarmPoolSlotTTL         time.Duration
-	ShutdownGrace           time.Duration
-	ShutdownDrainDelay      time.Duration
-	MinIOEndpoint           string
-	MinIOAccessKey          string
-	MinIOSecretKey          string
-	MinIOBucket             string
-	MinIOUseSSL             bool
-	LogFormat               string
+	NodeID                    string
+	GRPCAddr                  string
+	AdvertiseGRPCAddr         string
+	MetricsAddr               string
+	ControlPlaneAddr          string
+	ServiceToken              string
+	RuntimeName               string
+	DockerHost                string
+	SeccompProfile            string
+	MaxSessions               int
+	MaxExecConcurrency        int
+	MaxConcurrentColdStarts   int
+	MaxColdStartWaiters       int
+	HeartbeatInterval         time.Duration
+	WarmPoolTemplates         []WarmTemplateSpec
+	WarmPoolSlotTTL           time.Duration
+	ShutdownGrace             time.Duration
+	ShutdownDrainDelay        time.Duration
+	MinIOEndpoint             string
+	MinIOAccessKey            string
+	MinIOSecretKey            string
+	MinIOBucket               string
+	MinIOUseSSL               bool
+	EgressListenAddr          string
+	EgressAdvertiseAddr       string
+	EgressNetworkMode         string
+	EgressAllowInsecureBridge bool
+	LogFormat                 string
 }
 
 // LoadNode parses and validates Sandbox Node environment settings.
 func LoadNode(getenv func(string) string) (NodeConfig, error) {
 	cfg := NodeConfig{
-		NodeID:             strings.TrimSpace(getenv("SANDBOX_NODE_ID")),
-		GRPCAddr:           defaultString(getenv("SANDBOX_NODE_GRPC_ADDR"), ":8091"),
-		MetricsAddr:        defaultString(getenv("SANDBOX_NODE_METRICS_ADDR"), ":9091"),
-		ControlPlaneAddr:   strings.TrimSpace(getenv("CONTROL_PLANE_GRPC_ADDR")),
-		ServiceToken:       strings.TrimSpace(getenv("NODE_SERVICE_TOKEN")),
-		RuntimeName:        defaultString(getenv("SANDBOX_RUNTIME"), "runsc"),
-		DockerHost:         strings.TrimSpace(getenv("DOCKER_HOST")),
-		SeccompProfile:     strings.TrimSpace(getenv("SANDBOX_SECCOMP_PROFILE")),
-		MaxSessions:        32,
-		MaxExecConcurrency: 16,
-		HeartbeatInterval:  5 * time.Second,
-		WarmPoolSlotTTL:    15 * time.Minute,
-		ShutdownGrace:      30 * time.Second,
-		MinIOEndpoint:      strings.TrimSpace(getenv("MINIO_ENDPOINT")),
-		MinIOAccessKey:     strings.TrimSpace(getenv("MINIO_ACCESS_KEY")),
-		MinIOSecretKey:     strings.TrimSpace(getenv("MINIO_SECRET_KEY")),
-		MinIOBucket:        defaultString(getenv("MINIO_BUCKET"), "agent-sandbox-snapshots"),
-		LogFormat:          strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
+		NodeID:              strings.TrimSpace(getenv("SANDBOX_NODE_ID")),
+		GRPCAddr:            defaultString(getenv("SANDBOX_NODE_GRPC_ADDR"), ":8091"),
+		AdvertiseGRPCAddr:   strings.TrimSpace(getenv("SANDBOX_NODE_ADVERTISE_ADDR")),
+		MetricsAddr:         defaultString(getenv("SANDBOX_NODE_METRICS_ADDR"), ":9091"),
+		ControlPlaneAddr:    strings.TrimSpace(getenv("CONTROL_PLANE_GRPC_ADDR")),
+		ServiceToken:        strings.TrimSpace(getenv("NODE_SERVICE_TOKEN")),
+		RuntimeName:         defaultString(getenv("SANDBOX_RUNTIME"), "runsc"),
+		DockerHost:          strings.TrimSpace(getenv("DOCKER_HOST")),
+		SeccompProfile:      strings.TrimSpace(getenv("SANDBOX_SECCOMP_PROFILE")),
+		MaxSessions:         32,
+		MaxExecConcurrency:  16,
+		HeartbeatInterval:   5 * time.Second,
+		WarmPoolSlotTTL:     15 * time.Minute,
+		ShutdownGrace:       30 * time.Second,
+		MinIOEndpoint:       strings.TrimSpace(getenv("MINIO_ENDPOINT")),
+		MinIOAccessKey:      strings.TrimSpace(getenv("MINIO_ACCESS_KEY")),
+		MinIOSecretKey:      strings.TrimSpace(getenv("MINIO_SECRET_KEY")),
+		MinIOBucket:         defaultString(getenv("MINIO_BUCKET"), "agent-sandbox-snapshots"),
+		EgressListenAddr:    strings.TrimSpace(getenv("SANDBOX_EGRESS_LISTEN_ADDR")),
+		EgressAdvertiseAddr: strings.TrimSpace(getenv("SANDBOX_EGRESS_ADVERTISE_ADDR")),
+		EgressNetworkMode:   strings.TrimSpace(getenv("SANDBOX_EGRESS_NETWORK")),
+		LogFormat:           strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
 	}
 	if cfg.NodeID == "" {
 		host := strings.TrimSpace(getenv("HOSTNAME"))
@@ -239,6 +248,15 @@ func LoadNode(getenv func(string) string) (NodeConfig, error) {
 	}
 	if !isValidAddr(cfg.GRPCAddr) {
 		return NodeConfig{}, fmt.Errorf("SANDBOX_NODE_GRPC_ADDR %q is not a valid listen address", cfg.GRPCAddr)
+	}
+	if cfg.AdvertiseGRPCAddr != "" {
+		if !isValidAddr(cfg.AdvertiseGRPCAddr) || isWildcardListenAddr(cfg.AdvertiseGRPCAddr) {
+			return NodeConfig{}, fmt.Errorf("SANDBOX_NODE_ADVERTISE_ADDR %q must be a non-wildcard host:port address", cfg.AdvertiseGRPCAddr)
+		}
+	} else if cfg.ControlPlaneAddr != "" && isWildcardListenAddr(cfg.GRPCAddr) {
+		return NodeConfig{}, fmt.Errorf("SANDBOX_NODE_ADVERTISE_ADDR is required when CONTROL_PLANE_GRPC_ADDR is set and SANDBOX_NODE_GRPC_ADDR (%q) binds a wildcard address", cfg.GRPCAddr)
+	} else if !isWildcardListenAddr(cfg.GRPCAddr) {
+		cfg.AdvertiseGRPCAddr = cfg.GRPCAddr
 	}
 	if cfg.MetricsAddr != "" && !isValidAddr(cfg.MetricsAddr) {
 		return NodeConfig{}, fmt.Errorf("SANDBOX_NODE_METRICS_ADDR %q is not a valid listen address", cfg.MetricsAddr)
@@ -289,6 +307,36 @@ func LoadNode(getenv func(string) string) (NodeConfig, error) {
 	}
 	if err := validateMinIOValues(cfg.MinIOEndpoint, cfg.MinIOAccessKey, cfg.MinIOSecretKey); err != nil {
 		return NodeConfig{}, err
+	}
+	if raw := strings.TrimSpace(getenv("SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE")); raw != "" {
+		parsed, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE must be a boolean")
+		}
+		cfg.EgressAllowInsecureBridge = parsed
+	}
+	if cfg.EgressListenAddr != "" && !isValidAddr(cfg.EgressListenAddr) {
+		return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_LISTEN_ADDR %q is not a valid host:port address", cfg.EgressListenAddr)
+	}
+	if cfg.EgressAdvertiseAddr != "" {
+		if !isValidAddr(cfg.EgressAdvertiseAddr) || isWildcardListenAddr(cfg.EgressAdvertiseAddr) {
+			return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_ADVERTISE_ADDR %q must be a non-wildcard host:port address", cfg.EgressAdvertiseAddr)
+		}
+	} else if cfg.EgressListenAddr != "" && isWildcardListenAddr(cfg.EgressListenAddr) {
+		return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_ADVERTISE_ADDR is required when SANDBOX_EGRESS_LISTEN_ADDR (%q) binds a wildcard address", cfg.EgressListenAddr)
+	}
+	if cfg.EgressNetworkMode != "" {
+		switch strings.ToLower(cfg.EgressNetworkMode) {
+		case "host", "none":
+			return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_NETWORK %q is forbidden for allowlist egress", cfg.EgressNetworkMode)
+		case "bridge", "default":
+			if !cfg.EgressAllowInsecureBridge {
+				return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_NETWORK %q allows proxy bypass; configure an isolated --internal Docker network or set SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE=true for local dev only", cfg.EgressNetworkMode)
+			}
+		}
+	}
+	if cfg.EgressListenAddr != "" && cfg.EgressNetworkMode == "" && !cfg.EgressAllowInsecureBridge {
+		return NodeConfig{}, fmt.Errorf("SANDBOX_EGRESS_NETWORK is required when SANDBOX_EGRESS_LISTEN_ADDR is configured (unless SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE=true for local dev)")
 	}
 	if err := validateLogFormat(cfg.LogFormat); err != nil {
 		return NodeConfig{}, err
@@ -405,6 +453,15 @@ func parsePositiveDuration(value string, fallback time.Duration) (time.Duration,
 func isValidAddr(addr string) bool {
 	_, _, err := net.SplitHostPort(addr)
 	return err == nil
+}
+
+func isWildcardListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	return host == "" || host == "0.0.0.0" || host == "::"
 }
 
 // parseTenantAPIKeys parses "key1=tenant-a,key2=tenant-b".

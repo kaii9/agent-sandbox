@@ -1,7 +1,7 @@
 GOCACHE_DIR := $(CURDIR)/.cache/go-build
 COMPOSE_FILE := deploy/compose/docker-compose.yml
 PROTO_FILES := api/proto/sandbox/v1/node.proto
-VERSION ?= 1.0.0
+VERSION ?= 1.1.0
 CLI_LDFLAGS := -s -w -X main.cliVersion=$(VERSION)
 
 .PHONY: proto fmt fmt-check vet test test-race test-integration test-docker redteam chaos bench-coldstart-local bench-streaming build build-cli build-cli-all compose-config compose-up compose-down k8s-validate clean

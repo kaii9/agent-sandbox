@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,16 +35,17 @@ const (
 
 // ServerConfig configures the Sandbox Node gRPC service.
 type ServerConfig struct {
-	NodeID            string
-	GRPCAddr          string
-	ServiceToken      string
-	MaxSessions       int
-	MaxFileBytes      int64
-	ObjectStore       objectstore.Store
-	EgressProxy       *egress.Proxy
-	EgressProxyAddr   string // host:port reachable from containers (e.g. host.docker.internal:18081)
-	EgressNetworkMode string // isolated Docker network name for allowlist sessions (default "bridge" in local dev)
-	Metrics           *telemetry.Metrics
+	NodeID                    string
+	GRPCAddr                  string
+	ServiceToken              string
+	MaxSessions               int
+	MaxFileBytes              int64
+	ObjectStore               objectstore.Store
+	EgressProxy               *egress.Proxy
+	EgressProxyAddr           string // host:port reachable from containers (e.g. internal bridge gateway IP:18081)
+	EgressNetworkMode         string // isolated --internal Docker network name required for allowlist sessions
+	EgressAllowInsecureBridge bool   // explicit dev-only override allowing bridge fallback (default false = fail-closed)
+	Metrics                   *telemetry.Metrics
 }
 
 type boundSandbox struct {
@@ -61,6 +63,7 @@ type Server struct {
 	rt        runtime.SandboxRuntime
 	pool      *warmpool.Manager
 	admission *Admission
+	sampler   *resourceSampler
 
 	mu       sync.RWMutex
 	draining bool
@@ -86,6 +89,7 @@ func NewServer(cfg ServerConfig, rt runtime.SandboxRuntime, pool *warmpool.Manag
 		rt:        rt,
 		pool:      pool,
 		admission: admission,
+		sampler:   newResourceSampler(),
 		active:    make(map[string]boundSandbox),
 	}, nil
 }
@@ -109,6 +113,13 @@ func (s *Server) BeginDrain() {
 	s.draining = true
 	s.mu.Unlock()
 	s.admission.BeginDrain()
+}
+
+// IsDraining reports whether the node has entered graceful drain mode (used by /readyz).
+func (s *Server) IsDraining() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.draining
 }
 
 // ActiveCount returns the number of currently allocated sandboxes on this node.
@@ -141,6 +152,11 @@ func (s *Server) BuildHeartbeat() *sandboxv1.NodeHeartbeat {
 		})
 	}
 
+	var cpuPct, memPct float64
+	if s.sampler != nil {
+		cpuPct, memPct = s.sampler.Sample()
+	}
+
 	return &sandboxv1.NodeHeartbeat{
 		NodeId:          s.cfg.NodeID,
 		GrpcAddr:        s.cfg.GRPCAddr,
@@ -148,6 +164,8 @@ func (s *Server) BuildHeartbeat() *sandboxv1.NodeHeartbeat {
 		WarmSlots:       warmSlots,
 		ActiveSessions:  int32(activeCount),
 		MaxSessions:     int32(s.cfg.MaxSessions),
+		CpuUsagePct:     cpuPct,
+		MemUsagePct:     memPct,
 		TimestampUnixMs: time.Now().UTC().UnixMilli(),
 		RuntimeName:     s.rt.Info().OCIHandler,
 	}
@@ -187,6 +205,10 @@ func (s *Server) AllocateSandbox(ctx context.Context, req *sandboxv1.AllocateReq
 		if s.cfg.EgressProxy == nil || s.cfg.EgressProxyAddr == "" {
 			return nil, toGRPCError(domain.NewError(domain.ErrEgressBlocked, "egress allowlist proxy is not configured on this node"))
 		}
+		netMode, netErr := resolveAllowlistNetworkMode(s.cfg.EgressNetworkMode, s.cfg.EgressAllowInsecureBridge)
+		if netErr != nil {
+			return nil, toGRPCError(netErr)
+		}
 		creds, regErr := s.cfg.EgressProxy.RegisterSession(req.GetSessionId(), egressPolicy)
 		if regErr != nil {
 			return nil, toGRPCError(regErr)
@@ -199,10 +221,6 @@ func (s *Server) AllocateSandbox(ctx context.Context, req *sandboxv1.AllocateReq
 			"http_proxy":  proxyURL,
 			"https_proxy": proxyURL,
 			"NO_PROXY":    "",
-		}
-		netMode := s.cfg.EgressNetworkMode
-		if netMode == "" {
-			netMode = "bridge"
 		}
 		opts.NetworkMode = netMode
 	}
@@ -783,6 +801,24 @@ func toGRPCError(err error) error {
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
 	return status.Error(codes.Internal, err.Error())
+}
+
+func resolveAllowlistNetworkMode(configured string, allowInsecureBridge bool) (string, error) {
+	netMode := strings.TrimSpace(configured)
+	switch strings.ToLower(netMode) {
+	case "host", "none":
+		return "", domain.NewError(domain.ErrEgressBlocked, fmt.Sprintf("egress allowlist forbids network mode %q", netMode))
+	case "", "bridge", "default":
+		if !allowInsecureBridge {
+			return "", domain.NewError(domain.ErrEgressBlocked, "egress allowlist requires an isolated internal Docker network (SANDBOX_EGRESS_NETWORK); insecure bridge/default fallback is disabled")
+		}
+		if netMode == "" {
+			return "bridge", nil
+		}
+		return netMode, nil
+	default:
+		return netMode, nil
+	}
 }
 
 func protoToEgressPolicy(p *sandboxv1.EgressPolicy) domain.EgressPolicy {

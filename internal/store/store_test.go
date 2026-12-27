@@ -338,16 +338,107 @@ func runStoreConformanceSuite(t *testing.T, newStore func(t *testing.T) store.St
 			t.Fatalf("first create = %+v, %v, %v", first, replayed, err)
 		}
 
-		// Same key + same hash replays original session.
+		// Same key + same hash while still CREATING returns IDEMPOTENCY_CONFLICT (in-flight).
+		if _, _, err := st.CreateSession(ctx, store.CreateSessionParams{
+			TenantID:       "tenant-1",
+			Template:       domain.TemplatePython3,
+			IdempotencyKey: "req-001",
+			RequestHash:    hashA,
+			Now:            now.Add(500 * time.Millisecond),
+		}); err == nil {
+			t.Fatal("expected IDEMPOTENCY_CONFLICT for in-flight CREATING session")
+		} else if code, ok := domain.CodeOf(err); !ok || code != domain.ErrIdempotencyConflict {
+			t.Fatalf("in-flight err = %v, want IDEMPOTENCY_CONFLICT", err)
+		}
+
+		// Transition first session to ACTIVE -> same key + same hash replays original session.
+		tok, _ := domain.NewLeaseToken()
+		_, _ = st.ClaimSessionLease(ctx, store.ClaimSessionParams{
+			SessionID: first.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStateCreating, TargetState: domain.SessionStateCreating,
+			NodeID: "node-1", NewLeaseToken: tok, Now: now, LeaseDuration: time.Minute,
+		})
+		_, err = st.TransitionSessionState(ctx, store.TransitionSessionParams{
+			SessionID: first.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStateCreating, TargetState: domain.SessionStateActive,
+			ExpectedLeaseToken: tok, NewLeaseToken: tok,
+			NodeID: "node-1", SandboxRef: "sb-1", Now: now.Add(time.Second), LeaseDuration: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("activate first session: %v", err)
+		}
+
 		second, replayed, err := st.CreateSession(ctx, store.CreateSessionParams{
 			TenantID:       "tenant-1",
 			Template:       domain.TemplatePython3,
 			IdempotencyKey: "req-001",
 			RequestHash:    hashA,
-			Now:            now.Add(time.Second),
+			Now:            now.Add(2 * time.Second),
 		})
-		if err != nil || !replayed || second.SessionID != first.SessionID {
+		if err != nil || !replayed || second.SessionID != first.SessionID || second.State != domain.SessionStateActive {
 			t.Fatalf("replay = %+v, %v, %v", second, replayed, err)
+		}
+
+		// Failed creation releases the idempotency key so caller can safely retry with same key.
+		failedSess, replayed, err := st.CreateSession(ctx, store.CreateSessionParams{
+			TenantID:       "tenant-1",
+			Template:       domain.TemplatePython3,
+			IdempotencyKey: "req-retry-fail",
+			RequestHash:    hashA,
+			Now:            now.Add(3 * time.Second),
+		})
+		if err != nil || replayed {
+			t.Fatalf("failed-path create = %+v, %v, %v", failedSess, replayed, err)
+		}
+		ftok, _ := domain.NewLeaseToken()
+		_, _ = st.ClaimSessionLease(ctx, store.ClaimSessionParams{
+			SessionID: failedSess.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStateCreating, TargetState: domain.SessionStateCreating,
+			NewLeaseToken: ftok, Now: now.Add(3 * time.Second), LeaseDuration: time.Minute,
+		})
+		_, _ = st.TransitionSessionState(ctx, store.TransitionSessionParams{
+			SessionID: failedSess.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStateCreating, TargetState: domain.SessionStateFailed,
+			ExpectedLeaseToken: ftok, ClearLease: true, Now: now.Add(4 * time.Second),
+		})
+		retried, replayed, err := st.CreateSession(ctx, store.CreateSessionParams{
+			TenantID:       "tenant-1",
+			Template:       domain.TemplatePython3,
+			IdempotencyKey: "req-retry-fail",
+			RequestHash:    hashA,
+			Now:            now.Add(5 * time.Second),
+		})
+		if err != nil || replayed || retried.SessionID == failedSess.SessionID {
+			t.Fatalf("retry after FAILED = %+v, replayed=%v, err=%v; want fresh session", retried, replayed, err)
+		}
+		if err := st.DeleteIdempotencyKey(ctx, "tenant-1", "req-retry-fail"); err != nil {
+			t.Fatalf("DeleteIdempotencyKey: %v", err)
+		}
+
+		// SnapshotSHA256 round-trip persistence on Pause transition.
+		shaHex := strings.Repeat("c", 64)
+		_, err = st.TransitionSessionState(ctx, store.TransitionSessionParams{
+			SessionID: first.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStateActive, TargetState: domain.SessionStatePausing,
+			ExpectedLeaseToken: tok, NewLeaseToken: tok,
+			Now: now.Add(6 * time.Second), LeaseDuration: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("ACTIVE->PAUSING: %v", err)
+		}
+		paused, err := st.TransitionSessionState(ctx, store.TransitionSessionParams{
+			SessionID: first.SessionID, TenantID: "tenant-1",
+			ExpectedState: domain.SessionStatePausing, TargetState: domain.SessionStatePaused,
+			ExpectedLeaseToken: tok, ClearLease: true,
+			SnapshotKey: "snapshots/t1/s1.tar.zst", SnapshotSHA256: shaHex,
+			Now: now.Add(7 * time.Second),
+		})
+		if err != nil || paused.SnapshotSHA256 != shaHex {
+			t.Fatalf("paused SnapshotSHA256 = %q, err=%v; want %q", paused.SnapshotSHA256, err, shaHex)
+		}
+		fetchedPaused, ok, err := st.GetSession(ctx, first.SessionID, "tenant-1")
+		if err != nil || !ok || fetchedPaused.SnapshotSHA256 != shaHex {
+			t.Fatalf("GetSession SnapshotSHA256 = %q, ok=%v, err=%v", fetchedPaused.SnapshotSHA256, ok, err)
 		}
 
 		// Same key + different hash returns IDEMPOTENCY_CONFLICT.
@@ -474,8 +565,12 @@ func TestEmbeddedMigrationsContainCoreSchemaAndIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEmbeddedMigrations: %v", err)
 	}
-	if len(migrations) < 1 || migrations[0].Version != 1 || migrations[0].Name != "001_init.sql" {
+	if len(migrations) != 2 || migrations[0].Version != 1 || migrations[0].Name != "001_init.sql" ||
+		migrations[1].Version != 2 || migrations[1].Name != "002_snapshot_sha256.sql" {
 		t.Fatalf("unexpected migrations: %+v", migrations)
+	}
+	if !strings.Contains(migrations[1].SQL, "snapshot_sha256") {
+		t.Fatalf("002 migration missing snapshot_sha256 column: %s", migrations[1].SQL)
 	}
 	sql := migrations[0].SQL
 	for _, want := range []string{

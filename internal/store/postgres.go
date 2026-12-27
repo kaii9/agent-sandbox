@@ -237,15 +237,29 @@ func (s *PostgresStore) CreateSession(ctx context.Context, params CreateSessionP
 				}
 				existing, scanErr := scanSession(tx.QueryRow(ctx, sessionSelectSQL+` WHERE session_id = $1 AND tenant_id = $2`, existingSessionID, params.TenantID))
 				if scanErr != nil {
-					return domain.Session{}, false, scanErr
+					if !errors.Is(scanErr, pgx.ErrNoRows) {
+						return domain.Session{}, false, scanErr
+					}
+					if _, err := tx.Exec(ctx, `DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2`, params.TenantID, params.IdempotencyKey); err != nil {
+						return domain.Session{}, false, err
+					}
+				} else if existing.State == domain.SessionStateFailed {
+					// Release failed idempotency binding so callers can retry safely with the same key.
+					if _, err := tx.Exec(ctx, `DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2`, params.TenantID, params.IdempotencyKey); err != nil {
+						return domain.Session{}, false, err
+					}
+				} else if existing.State == domain.SessionStateCreating {
+					return domain.Session{}, false, domain.NewError(domain.ErrIdempotencyConflict, "idempotent session creation is still in progress; retry shortly")
+				} else {
+					if err := tx.Commit(ctx); err != nil {
+						return domain.Session{}, false, err
+					}
+					return existing, true, nil
 				}
-				if err := tx.Commit(ctx); err != nil {
+			} else {
+				if _, err := tx.Exec(ctx, `DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2`, params.TenantID, params.IdempotencyKey); err != nil {
 					return domain.Session{}, false, err
 				}
-				return existing, true, nil
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2`, params.TenantID, params.IdempotencyKey); err != nil {
-				return domain.Session{}, false, err
 			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return domain.Session{}, false, err
@@ -292,6 +306,14 @@ func (s *PostgresStore) CreateSession(ctx context.Context, params CreateSessionP
 		return domain.Session{}, false, err
 	}
 	return sess, false, nil
+}
+
+func (s *PostgresStore) DeleteIdempotencyKey(ctx context.Context, tenantID, key string) error {
+	if tenantID == "" || key == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2`, tenantID, key)
+	return err
 }
 
 func (s *PostgresStore) GetSession(ctx context.Context, sessionID, tenantID string) (domain.Session, bool, error) {
@@ -413,15 +435,16 @@ func (s *PostgresStore) TransitionSessionState(ctx context.Context, params Trans
 		    node_id = COALESCE(NULLIF($8, ''), node_id),
 		    sandbox_ref = COALESCE(NULLIF($9, ''), sandbox_ref),
 		    snapshot_key = COALESCE(NULLIF($10, ''), snapshot_key),
-		    cold_start_ms = CASE WHEN $11 > 0 THEN $11 ELSE cold_start_ms END,
-		    source = COALESCE(NULLIF($12, ''), source),
-		    last_active_at = $13,
-		    updated_at = $13
+		    snapshot_sha256 = COALESCE(NULLIF($11, ''), snapshot_sha256),
+		    cold_start_ms = CASE WHEN $12 > 0 THEN $12 ELSE cold_start_ms END,
+		    source = COALESCE(NULLIF($13, ''), source),
+		    last_active_at = $14,
+		    updated_at = $14
 		WHERE session_id = $1
 		  AND tenant_id = $2
 		  AND state = $3
 		  AND lease_token = $4
-		  AND lease_expires_at > $13
+		  AND lease_expires_at > $14
 		RETURNING `+sessionColumns,
 		params.SessionID,
 		params.TenantID,
@@ -433,6 +456,7 @@ func (s *PostgresStore) TransitionSessionState(ctx context.Context, params Trans
 		params.NodeID,
 		params.SandboxRef,
 		params.SnapshotKey,
+		params.SnapshotSHA256,
 		params.ColdStartMS,
 		string(params.Source),
 		now,
@@ -558,7 +582,7 @@ func (s *PostgresStore) CompleteExecRun(ctx context.Context, execID string, stat
 const sessionColumns = `
 	session_id, tenant_id, template, state, node_id, sandbox_ref,
 	lease_token, lease_expires_at, egress_policy_json, snapshot_key,
-	cold_start_ms, source, idle_timeout_sec, ttl_sec,
+	snapshot_sha256, cold_start_ms, source, idle_timeout_sec, ttl_sec,
 	created_at, last_active_at, updated_at`
 
 const sessionSelectSQL = `SELECT ` + sessionColumns + ` FROM sessions`
@@ -582,6 +606,7 @@ func scanSession(row rowScanner) (domain.Session, error) {
 		&sess.LeaseExpiresAt,
 		&policyRaw,
 		&sess.SnapshotKey,
+		&sess.SnapshotSHA256,
 		&sess.ColdStartMS,
 		&source,
 		&sess.IdleTimeoutSec,

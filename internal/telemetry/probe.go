@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -76,28 +77,33 @@ func shutdownProbeServer(server *http.Server) {
 }
 
 // Bind listens synchronously on addr and serves probes/metrics in the background.
-// If Serve exits unexpectedly, cancel is called to trigger coordinated shutdown.
-func Bind(ctx context.Context, addr string, handler http.Handler, cancel context.CancelFunc) (string, error) {
+// Its lifecycle is intentionally decoupled from the main service context so
+// callers can flip /readyz to 503 during ShutdownDrainDelay and invoke the
+// returned stop function as the final step of graceful shutdown.
+// If Serve exits unexpectedly, onServeError is invoked to trigger shutdown.
+func Bind(addr string, handler http.Handler, onServeError func()) (string, func(), error) {
 	if handler == nil {
-		return "", fmt.Errorf("probe handler is nil")
+		return "", nil, fmt.Errorf("probe handler is nil")
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return "", fmt.Errorf("probe listen %s: %w", addr, err)
+		return "", nil, fmt.Errorf("probe listen %s: %w", addr, err)
 	}
 	server := newProbeServer(handler)
-	go func() {
-		<-ctx.Done()
-		shutdownProbeServer(server)
-	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			shutdownProbeServer(server)
+		})
+	}
 	go func() {
 		slog.Info("metrics/probe server listening", "addr", listener.Addr().String())
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("metrics/probe serve failed", "error", err)
-			if cancel != nil {
-				cancel()
+			if onServeError != nil {
+				onServeError()
 			}
 		}
 	}()
-	return listener.Addr().String(), nil
+	return listener.Addr().String(), stop, nil
 }

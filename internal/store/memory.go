@@ -113,10 +113,14 @@ func (s *MemoryStore) CreateSession(_ context.Context, params CreateSessionParam
 				return domain.Session{}, false, domain.NewError(domain.ErrIdempotencyConflict, "idempotency key reused with different request parameters")
 			}
 			existing, exists := s.sessions[rec.SessionID]
-			if !exists {
-				return domain.Session{}, false, domain.NewError(domain.ErrInvalidArgument, "idempotent session record missing")
+			if !exists || existing.State == domain.SessionStateFailed {
+				// Release failed/orphaned idempotency binding so callers can safely retry.
+				delete(s.idempotency, k)
+			} else if existing.State == domain.SessionStateCreating {
+				return domain.Session{}, false, domain.NewError(domain.ErrIdempotencyConflict, "idempotent session creation is still in progress; retry shortly")
+			} else {
+				return cloneSession(existing), true, nil
 			}
-			return cloneSession(existing), true, nil
 		}
 	}
 
@@ -152,6 +156,16 @@ func (s *MemoryStore) CreateSession(_ context.Context, params CreateSessionParam
 		}
 	}
 	return cloneSession(sess), false, nil
+}
+
+func (s *MemoryStore) DeleteIdempotencyKey(_ context.Context, tenantID, key string) error {
+	if tenantID == "" || key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	delete(s.idempotency, idempotencyKey{tenantID: tenantID, key: key})
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *MemoryStore) GetSession(_ context.Context, sessionID, tenantID string) (domain.Session, bool, error) {
@@ -280,6 +294,9 @@ func (s *MemoryStore) TransitionSessionState(_ context.Context, params Transitio
 	}
 	if params.SnapshotKey != "" {
 		sess.SnapshotKey = params.SnapshotKey
+	}
+	if params.SnapshotSHA256 != "" {
+		sess.SnapshotSHA256 = params.SnapshotSHA256
 	}
 	if params.ColdStartMS > 0 {
 		sess.ColdStartMS = params.ColdStartMS

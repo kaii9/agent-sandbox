@@ -1,6 +1,8 @@
 package integration_test
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,6 +27,7 @@ import (
 	"github.com/kaii9/agent-sandbox/internal/runtime/warmpool"
 	"github.com/kaii9/agent-sandbox/internal/scheduler"
 	"github.com/kaii9/agent-sandbox/internal/store"
+	"github.com/kaii9/agent-sandbox/internal/workspace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -216,5 +219,90 @@ func TestM3PauseResumeSHA256IntegrityAndSnapshotFailureRollback(t *testing.T) {
 		if g.StatusCode != http.StatusOK || sha256Hex(got) != sha256Hex(want) {
 			t.Fatalf("restored %s SHA mismatch: status=%d gotSHA=%s wantSHA=%s", path, g.StatusCode, sha256Hex(got), sha256Hex(want))
 		}
+	}
+}
+
+func TestM3ResumeDetectsCorruptedSnapshotSHA256AndRollsBackToPaused(t *testing.T) {
+	t.Parallel()
+
+	rt := runtime.NewFakeRuntime(runtime.FakeOptions{})
+	objStore := objectstore.NewMemoryStore()
+	baseURL, client, _, _ := startSnapshotStack(t, rt, objStore, domain.TemplatePython3, 2)
+
+	// 1. Create session & write file.
+	resp := doReq(t, client, http.MethodPost, baseURL+"/v1/sessions", "key-a", nil, strings.NewReader(`{"template":"python3"}`))
+	var created map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d %+v", resp.StatusCode, created)
+	}
+	sessID := created["session_id"].(string)
+
+	putResp := doReq(t, client, http.MethodPut, baseURL+"/v1/sessions/"+sessID+"/files?path=data/secret.txt", "key-a", nil, strings.NewReader("integrity-protected-payload"))
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT file = %d", putResp.StatusCode)
+	}
+
+	// 2. Pause -> persists snapshot_key + snapshot_sha256.
+	pauseResp := doReq(t, client, http.MethodPost, baseURL+"/v1/sessions/"+sessID+"/pause", "key-a", nil, nil)
+	var pauseOut map[string]any
+	_ = json.NewDecoder(pauseResp.Body).Decode(&pauseOut)
+	pauseResp.Body.Close()
+	if pauseResp.StatusCode != http.StatusOK {
+		t.Fatalf("Pause = %d %+v", pauseResp.StatusCode, pauseOut)
+	}
+	snapKey, _ := pauseOut["snapshot_key"].(string)
+	snapSHA, _ := pauseOut["snapshot_sha256"].(string)
+	if snapKey == "" || len(snapSHA) != 64 {
+		t.Fatalf("Pause missing snapshot metadata: %+v", pauseOut)
+	}
+
+	// 3. Replace stored object with a DIFFERENT syntactically valid tar.zst archive
+	// so ONLY the persisted ExpectedSha256 check can catch the tampering.
+	var forgedTar bytes.Buffer
+	tw := tar.NewWriter(&forgedTar)
+	forgedPayload := []byte("tampered-evil-content")
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "data/secret.txt",
+		Mode: 0o644,
+		Size: int64(len(forgedPayload)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(forgedPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var forgedZstd bytes.Buffer
+	if _, err := workspace.CompressTarToZstd(context.Background(), &forgedTar, &forgedZstd, workspace.DefaultMaxArchiveBytes); err != nil {
+		t.Fatalf("compress forged archive: %v", err)
+	}
+	if _, err := objStore.PutStream(context.Background(), snapKey, bytes.NewReader(forgedZstd.Bytes()), int64(forgedZstd.Len()), "application/zstd"); err != nil {
+		t.Fatalf("overwrite forged snapshot: %v", err)
+	}
+
+	// 4. Resume MUST fail with SHA-256 mismatch error AND safely roll back state to PAUSED.
+	resumeResp := doReq(t, client, http.MethodPost, baseURL+"/v1/sessions/"+sessID+"/resume", "key-a", nil, nil)
+	var resumeErrBody map[string]any
+	_ = json.NewDecoder(resumeResp.Body).Decode(&resumeErrBody)
+	resumeResp.Body.Close()
+	if resumeResp.StatusCode == http.StatusOK {
+		t.Fatalf("Resume unexpectedly succeeded on forged snapshot: %+v", resumeErrBody)
+	}
+	msg, _ := resumeErrBody["message"].(string)
+	if !strings.Contains(strings.ToLower(msg), "sha256") && !strings.Contains(strings.ToLower(msg), "checksum") && !strings.Contains(strings.ToLower(msg), "mismatch") {
+		t.Fatalf("Resume error did not report SHA-256 mismatch: status=%d body=%+v", resumeResp.StatusCode, resumeErrBody)
+	}
+
+	getSess := doReq(t, client, http.MethodGet, baseURL+"/v1/sessions/"+sessID, "key-a", nil, nil)
+	var sessState map[string]any
+	_ = json.NewDecoder(getSess.Body).Decode(&sessState)
+	getSess.Body.Close()
+	if sessState["state"] != string(domain.SessionStatePaused) {
+		t.Fatalf("state after failed tampered resume = %v, want PAUSED", sessState["state"])
 	}
 }

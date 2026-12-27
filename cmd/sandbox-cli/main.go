@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-var cliVersion = "1.0.0"
+var cliVersion = "1.1.0"
 
 type cliApp struct {
 	endpoint string

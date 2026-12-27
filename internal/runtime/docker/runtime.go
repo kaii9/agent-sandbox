@@ -80,7 +80,7 @@ type Config struct {
 // Runtime implements runtime.SandboxRuntime using the Docker Engine HTTP/Unix-socket API.
 type Runtime struct {
 	runtimeName    string
-	seccompProfile string
+	seccompOpt     string
 	apiPrefix      string
 	baseURL        string
 	templateImages map[domain.Template]string
@@ -142,9 +142,14 @@ func New(cfg Config) (*Runtime, error) {
 		httpClient = &http.Client{Transport: transport}
 	}
 
+	seccompOpt, err := resolveSeccompOption(cfg.SeccompProfile)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Runtime{
 		runtimeName:    rtName,
-		seccompProfile: strings.TrimSpace(cfg.SeccompProfile),
+		seccompOpt:     seccompOpt,
 		apiPrefix:      "/" + apiVersion,
 		baseURL:        baseURL,
 		templateImages: images,
@@ -153,6 +158,38 @@ func New(cfg Config) (*Runtime, error) {
 		seenOOMKills:   make(map[string]int64),
 		seenPidsMax:    make(map[string]int64),
 	}, nil
+}
+
+// resolveSeccompOption converts a seccomp profile specification into a Docker
+// Engine REST API HostConfig.SecurityOpt entry. Docker Engine API expects
+// "seccomp=unconfined" or "seccomp=<inline-json>" (not a filesystem path).
+func resolveSeccompOption(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if trimmed == "unconfined" {
+		return "seccomp=unconfined", nil
+	}
+	var payload []byte
+	if strings.HasPrefix(trimmed, "{") {
+		payload = []byte(trimmed)
+	} else {
+		data, err := os.ReadFile(trimmed)
+		if err != nil {
+			return "", domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("read seccomp profile %q", trimmed), err)
+		}
+		payload = data
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return "", domain.WrapError(domain.ErrInvalidArgument, "invalid seccomp profile JSON", err)
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, payload); err != nil {
+		return "", domain.WrapError(domain.ErrInvalidArgument, "compact seccomp profile JSON", err)
+	}
+	return "seccomp=" + compacted.String(), nil
 }
 
 func resolveDockerEndpoint(raw string) (string, func(context.Context) (net.Conn, error), error) {
@@ -317,12 +354,16 @@ func (r *Runtime) buildCreateRequest(spec runtime.SandboxSpec) (createContainerR
 	if spec.NoNewPrivileges {
 		securityOpts = append(securityOpts, "no-new-privileges:true")
 	}
-	seccomp := strings.TrimSpace(spec.SeccompProfile)
-	if seccomp == "" {
-		seccomp = r.seccompProfile
+	seccompOpt := r.seccompOpt
+	if strings.TrimSpace(spec.SeccompProfile) != "" {
+		var err error
+		seccompOpt, err = resolveSeccompOption(spec.SeccompProfile)
+		if err != nil {
+			return createContainerRequest{}, nil, err
+		}
 	}
-	if seccomp != "" {
-		securityOpts = append(securityOpts, "seccomp="+seccomp)
+	if seccompOpt != "" {
+		securityOpts = append(securityOpts, seccompOpt)
 	}
 
 	networkMode := strings.TrimSpace(spec.NetworkMode)

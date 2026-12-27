@@ -92,3 +92,77 @@ func TestLoadNodeValidationAndRedaction(t *testing.T) {
 		t.Fatal("partial MinIO configuration should fail")
 	}
 }
+
+func TestLoadNodeAdvertiseAddrAndEgressValidation(t *testing.T) {
+	t.Parallel()
+
+	// Wildcard listen + CONTROL_PLANE_GRPC_ADDR without explicit advertise addr MUST fail.
+	for _, listen := range []string{":8091", "0.0.0.0:8091", "[::]:8091"} {
+		if _, err := config.LoadNode(envLookup(map[string]string{
+			"SANDBOX_RUNTIME":         "fake",
+			"SANDBOX_NODE_GRPC_ADDR":  listen,
+			"CONTROL_PLANE_GRPC_ADDR": "10.0.0.2:8090",
+		})); err == nil {
+			t.Fatalf("expected error for wildcard GRPCAddr %q without SANDBOX_NODE_ADVERTISE_ADDR", listen)
+		}
+	}
+
+	// Wildcard listen WITH valid non-wildcard advertise addr succeeds.
+	cfg, err := config.LoadNode(envLookup(map[string]string{
+		"SANDBOX_RUNTIME":             "fake",
+		"SANDBOX_NODE_GRPC_ADDR":      ":8091",
+		"SANDBOX_NODE_ADVERTISE_ADDR": "10.140.0.3:8091",
+		"CONTROL_PLANE_GRPC_ADDR":     "10.140.0.2:8090",
+	}))
+	if err != nil || cfg.AdvertiseGRPCAddr != "10.140.0.3:8091" {
+		t.Fatalf("explicit advertise addr failed: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Concrete loopback listen auto-defaults AdvertiseGRPCAddr to GRPCAddr.
+	cfgLocal, err := config.LoadNode(envLookup(map[string]string{
+		"SANDBOX_RUNTIME":         "fake",
+		"SANDBOX_NODE_GRPC_ADDR":  "127.0.0.1:18091",
+		"CONTROL_PLANE_GRPC_ADDR": "127.0.0.1:18090",
+	}))
+	if err != nil || cfgLocal.AdvertiseGRPCAddr != "127.0.0.1:18091" {
+		t.Fatalf("loopback auto-advertise failed: cfg=%+v err=%v", cfgLocal, err)
+	}
+
+	// Wildcard advertise addr is rejected.
+	if _, err := config.LoadNode(envLookup(map[string]string{
+		"SANDBOX_RUNTIME":             "fake",
+		"SANDBOX_NODE_ADVERTISE_ADDR": "0.0.0.0:8091",
+	})); err == nil {
+		t.Fatal("wildcard SANDBOX_NODE_ADVERTISE_ADDR must fail")
+	}
+
+	// Egress fail-closed validation.
+	egressErrCases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{"bridge-without-override", map[string]string{"SANDBOX_RUNTIME": "fake", "SANDBOX_EGRESS_NETWORK": "bridge"}},
+		{"default-without-override", map[string]string{"SANDBOX_RUNTIME": "fake", "SANDBOX_EGRESS_NETWORK": "default"}},
+		{"host-always-forbidden", map[string]string{"SANDBOX_RUNTIME": "fake", "SANDBOX_EGRESS_NETWORK": "host", "SANDBOX_EGRESS_ALLOW_INSECURE_BRIDGE": "true"}},
+		{"listen-without-network", map[string]string{"SANDBOX_RUNTIME": "fake", "SANDBOX_EGRESS_LISTEN_ADDR": "172.25.0.1:18081"}},
+		{"wildcard-listen-without-advertise", map[string]string{"SANDBOX_RUNTIME": "fake", "SANDBOX_EGRESS_LISTEN_ADDR": ":18081", "SANDBOX_EGRESS_NETWORK": "agent-sandbox-egress"}},
+	}
+	for _, tc := range egressErrCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.LoadNode(envLookup(tc.env)); err == nil {
+				t.Fatalf("expected egress validation error for %s", tc.name)
+			}
+		})
+	}
+
+	// Valid isolated internal network + explicit gateway bind succeeds.
+	egCfg, err := config.LoadNode(envLookup(map[string]string{
+		"SANDBOX_RUNTIME":               "fake",
+		"SANDBOX_EGRESS_NETWORK":        "agent-sandbox-egress",
+		"SANDBOX_EGRESS_LISTEN_ADDR":    "172.25.0.1:18081",
+		"SANDBOX_EGRESS_ADVERTISE_ADDR": "172.25.0.1:18081",
+	}))
+	if err != nil || egCfg.EgressNetworkMode != "agent-sandbox-egress" || egCfg.EgressAllowInsecureBridge {
+		t.Fatalf("valid egress config failed: %+v, err=%v", egCfg, err)
+	}
+}

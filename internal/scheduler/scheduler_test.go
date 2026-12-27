@@ -204,3 +204,85 @@ func TestScavengerReclaimsExpiredAndOfflineNodeSessions(t *testing.T) {
 		t.Fatalf("scheduler LookupNode(node-dies) after reconnect = %+v, %v; want READY", n, ok)
 	}
 }
+
+func TestMultiReplicaSchedulerSyncAndLookupFromSharedStore(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 27, 23, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	ctx := context.Background()
+	sharedStore := store.NewMemoryStore()
+
+	replicaA := scheduler.New(sharedStore, scheduler.Config{HeartbeatTimeout: 15 * time.Second, Now: clock})
+	replicaB := scheduler.New(sharedStore, scheduler.Config{HeartbeatTimeout: 15 * time.Second, Now: clock})
+
+	// Only Replica A receives heartbeats from node-a and node-b.
+	if err := replicaA.RecordHeartbeat(ctx, &sandboxv1.NodeHeartbeat{
+		NodeId: "node-a", GrpcAddr: "10.140.0.2:8091", Status: sandboxv1.NodeStatus_NODE_STATUS_READY,
+		ActiveSessions: 2, MaxSessions: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := replicaA.RecordHeartbeat(ctx, &sandboxv1.NodeHeartbeat{
+		NodeId: "node-b", GrpcAddr: "10.140.0.3:8091", Status: sandboxv1.NodeStatus_NODE_STATUS_READY,
+		ActiveSessions: 1, MaxSessions: 10,
+		WarmSlots: []*sandboxv1.WarmPoolSlotStatus{{Template: "python3", Available: 2, TargetMin: 2, TargetMax: 4}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replica B has never received a direct heartbeat, yet LookupNodeCtx falls back to Store.
+	nodeA, ok := replicaB.LookupNodeCtx(ctx, "node-a")
+	if !ok || nodeA.GRPCAddr != "10.140.0.2:8091" {
+		t.Fatalf("replicaB.LookupNodeCtx(node-a) = %+v, %v", nodeA, ok)
+	}
+
+	// Replica B can schedule python3 onto node-b (warm pool winner) after sync.
+	if err := replicaB.SyncFromStore(ctx); err != nil {
+		t.Fatalf("replicaB.SyncFromStore: %v", err)
+	}
+	picked, err := replicaB.SelectNode(ctx, domain.TemplatePython3)
+	if err != nil || picked.NodeID != "node-b" {
+		t.Fatalf("replicaB.SelectNode = %+v, %v; want node-b", picked, err)
+	}
+
+	// Re-syncing the exact same heartbeat timestamp must NOT clobber Replica B's optimistic counter.
+	if err := replicaB.SyncFromStore(ctx); err != nil {
+		t.Fatalf("second SyncFromStore: %v", err)
+	}
+	nodeBLocal, _ := replicaB.LookupNode("node-b")
+	if nodeBLocal.ActiveSessions != 2 || nodeBLocal.WarmSlots["python3"].Available != 1 {
+		t.Fatalf("SyncFromStore clobbered optimistic counters: %+v", nodeBLocal)
+	}
+
+	// When Replica A marks node-b OFFLINE after timeout, Replica B observes OFFLINE via SyncFromStore.
+	advance(20 * time.Second)
+	_ = replicaA.RecordHeartbeat(ctx, &sandboxv1.NodeHeartbeat{
+		NodeId: "node-a", GrpcAddr: "10.140.0.2:8091", Status: sandboxv1.NodeStatus_NODE_STATUS_READY,
+		ActiveSessions: 2, MaxSessions: 10,
+	})
+	_ = replicaA.SyncOfflineNodes(ctx)
+
+	if err := replicaB.SyncFromStore(ctx); err != nil {
+		t.Fatalf("SyncFromStore after offline: %v", err)
+	}
+	nodeBOffline, ok := replicaB.LookupNode("node-b")
+	if !ok || nodeBOffline.Status != domain.NodeStatusOffline {
+		t.Fatalf("replicaB node-b after peer offline = %+v, %v; want OFFLINE", nodeBOffline, ok)
+	}
+	pickedFallback, err := replicaB.SelectNode(ctx, domain.TemplatePython3)
+	if err != nil || pickedFallback.NodeID != "node-a" {
+		t.Fatalf("replicaB fallback SelectNode = %+v, %v; want node-a", pickedFallback, err)
+	}
+}

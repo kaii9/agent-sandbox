@@ -144,7 +144,7 @@ func (s *Scavenger) reclaimSession(ctx context.Context, sess domain.Session, now
 
 	// Best-effort remote destroy if node address is known.
 	if s.clients != nil && s.sched != nil && sess.NodeID != "" && sess.SandboxRef != "" {
-		if node, ok := s.sched.LookupNode(sess.NodeID); ok && node.GRPCAddr != "" {
+		if node, ok := s.sched.LookupNodeCtx(ctx, sess.NodeID); ok && node.GRPCAddr != "" {
 			if client, cErr := s.clients.Client(node.GRPCAddr); cErr == nil {
 				rpcCtx, cancel := context.WithTimeout(s.clients.OutgoingContext(ctx), 3*time.Second)
 				_, _ = client.DestroySandbox(rpcCtx, &sandboxv1.DestroyRequest{

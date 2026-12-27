@@ -1,9 +1,9 @@
-# Agent Sandbox M4 End-to-End MCP Self-Healing Trace
+# Agent Sandbox M4 Deterministic MCP Protocol E2E Self-Healing Trace
 
+- **Scope**: Deterministic MCP protocol self-healing & Pause/Resume transcript (recorded via `scripts/demo-agent-mcp-loop.sh`)
 - **Transport**: Native MCP Streamable HTTP (`/mcp`, `github.com/modelcontextprotocol/go-sdk`)
-- **Container Runtime**: Docker (`runc`, `python:3.12-alpine`, ReadOnlyRootfs + NonRoot `65532:65532` + `NetworkMode=none`)
-- **Snapshot Backend**: Live MinIO (`tar.zst` streaming)
-- **Linux gVisor (`runsc`) Production Gate**: `PENDING_LINUX_HOST` (this trace was recorded on local macOS Docker Desktop `runc`)
+- **Recorded Environment**: Local macOS Docker Desktop (`runc`, `python:3.12-alpine`, ReadOnlyRootfs + NonRoot `65532:65532` + `NetworkMode=none`) + live MinIO (`tar.zst` streaming)
+- **Linux gVisor (`runsc`) Note**: The exact same automated test (`TestM4DockerAgentSelfHealingMCPLoop`) also passed on real Linux + gVisor (`runsc release-20261226.0`, `sandbox-cp-node1`, `2.31s`, baseline commit `288cfdc`); the verbatim JSON transcript below is the deterministic local `runc` capture archived during M4.
 
 ---
 

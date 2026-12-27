@@ -11,6 +11,7 @@ import (
 
 	sandboxv1 "github.com/kaii9/agent-sandbox/api/gen/sandbox/v1"
 	"github.com/kaii9/agent-sandbox/internal/domain"
+	"github.com/kaii9/agent-sandbox/internal/egress"
 	"github.com/kaii9/agent-sandbox/internal/nodeagent"
 	"github.com/kaii9/agent-sandbox/internal/runtime"
 	"github.com/kaii9/agent-sandbox/internal/runtime/warmpool"
@@ -199,5 +200,75 @@ func TestNodeAgentFencingAuthExecStreamAndFiles(t *testing.T) {
 		SessionId: "s-1", LeaseToken: tok, SandboxRef: alloc.GetSandboxRef(),
 	}); err != nil || !resp.GetDestroyed() {
 		t.Fatalf("valid destroy = %+v, %v", resp, err)
+	}
+}
+
+func TestNodeAgentAllowlistEgressFailClosedWithoutIsolatedNetwork(t *testing.T) {
+	t.Parallel()
+
+	newNode := func(t *testing.T, netMode string, allowInsecure bool) *nodeagent.Server {
+		t.Helper()
+		rt := runtime.NewFakeRuntime(runtime.FakeOptions{})
+		pool, err := warmpool.New(rt, warmpool.Config{NodeID: "egress-test-node"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pool.Close(context.Background()) })
+		proxy := egress.NewProxy(egress.Config{})
+		srv, err := nodeagent.NewServer(nodeagent.ServerConfig{
+			NodeID:                    "egress-test-node",
+			MaxSessions:               4,
+			EgressProxy:               proxy,
+			EgressProxyAddr:           "172.25.0.1:18081",
+			EgressNetworkMode:         netMode,
+			EgressAllowInsecureBridge: allowInsecure,
+		}, rt, pool, nodeagent.NewAdmission(4, 4, time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+
+	makeReq := func(t *testing.T) *sandboxv1.AllocateRequest {
+		t.Helper()
+		tok, err := domain.NewLeaseToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &sandboxv1.AllocateRequest{
+			SessionId:  "sess-eg-" + tok[:8],
+			TenantId:   "tenant-1",
+			LeaseToken: tok,
+			Template:   "bash-alpine",
+			EgressPolicy: &sandboxv1.EgressPolicy{
+				Mode:           sandboxv1.EgressMode_EGRESS_MODE_ALLOWLIST,
+				AllowedDomains: []string{"pypi.org"},
+				AllowedPorts:   []int32{443},
+			},
+		}
+	}
+
+	// Empty, bridge, default, host MUST fail-closed with EGRESS_BLOCKED when allowInsecure=false.
+	for _, netMode := range []string{"", "bridge", "default", "host", "none"} {
+		srv := newNode(t, netMode, false)
+		_, err := srv.AllocateSandbox(context.Background(), makeReq(t))
+		if err == nil || !strings.Contains(err.Error(), string(domain.ErrEgressBlocked)) {
+			t.Fatalf("netMode=%q (allowInsecure=false): got err=%v, want EGRESS_BLOCKED", netMode, err)
+		}
+	}
+
+	// host MUST remain blocked even if allowInsecure=true.
+	if _, err := newNode(t, "host", true).AllocateSandbox(context.Background(), makeReq(t)); err == nil || !strings.Contains(err.Error(), string(domain.ErrEgressBlocked)) {
+		t.Fatalf("netMode=host (allowInsecure=true): got err=%v, want EGRESS_BLOCKED", err)
+	}
+
+	// Explicit isolated internal Docker network succeeds with allowInsecure=false.
+	if resp, err := newNode(t, "agent-sandbox-egress", false).AllocateSandbox(context.Background(), makeReq(t)); err != nil || resp.GetSandboxRef() == "" {
+		t.Fatalf("isolated network allocate = %+v, err=%v; want success", resp, err)
+	}
+
+	// Explicit dev-only override allows bridge fallback.
+	if resp, err := newNode(t, "", true).AllocateSandbox(context.Background(), makeReq(t)); err != nil || resp.GetSandboxRef() == "" {
+		t.Fatalf("explicit insecure bridge override = %+v, err=%v; want success", resp, err)
 	}
 }

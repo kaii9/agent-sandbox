@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -46,10 +48,15 @@ func TestDockerCreateInjectsHardenedRunscSecuritySpec(t *testing.T) {
 	}))
 	defer server.Close()
 
+	seccompPath := filepath.Join(t.TempDir(), "seccomp.json")
+	if err := os.WriteFile(seccompPath, []byte("{\n  \"defaultAction\": \"SCMP_ACT_ERRNO\",\n  \"syscalls\": []\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	rt, err := New(Config{
 		Host:           server.URL,
 		RuntimeName:    "runsc",
-		SeccompProfile: "/etc/agent-sandbox/seccomp.json",
+		SeccompProfile: seccompPath,
 		HTTPClient:     server.Client(),
 	})
 	if err != nil {
@@ -106,8 +113,8 @@ func TestDockerCreateInjectsHardenedRunscSecuritySpec(t *testing.T) {
 		t.Errorf("Labels = %v", captured.Labels)
 	}
 	secOpts := strings.Join(captured.HostConfig.SecurityOpt, ",")
-	if !strings.Contains(secOpts, "no-new-privileges:true") || !strings.Contains(secOpts, "seccomp=/etc/agent-sandbox/seccomp.json") {
-		t.Errorf("SecurityOpt = %v", captured.HostConfig.SecurityOpt)
+	if !strings.Contains(secOpts, "no-new-privileges:true") || !strings.Contains(secOpts, `seccomp={"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}`) {
+		t.Errorf("SecurityOpt = %v (expected compacted inline JSON, not file path)", captured.HostConfig.SecurityOpt)
 	}
 
 	if err := rt.Start(context.Background(), handle.Ref); err != nil {
@@ -416,4 +423,41 @@ func TestDockerRunscOOMAndPidsExhaustedDetection(t *testing.T) {
 			t.Fatalf("normal error misclassified: %+v", res)
 		}
 	})
+}
+
+func TestDockerSeccompOptionResolution(t *testing.T) {
+	t.Parallel()
+
+	// Empty skips seccomp option.
+	if got, err := resolveSeccompOption(""); err != nil || got != "" {
+		t.Fatalf("empty = %q, %v", got, err)
+	}
+	// unconfined passes through verbatim.
+	if got, err := resolveSeccompOption("unconfined"); err != nil || got != "seccomp=unconfined" {
+		t.Fatalf("unconfined = %q, %v", got, err)
+	}
+	// Inline JSON is validated and compacted.
+	if got, err := resolveSeccompOption(`{ "defaultAction": "SCMP_ACT_ERRNO" }`); err != nil || got != `seccomp={"defaultAction":"SCMP_ACT_ERRNO"}` {
+		t.Fatalf("inline JSON = %q, %v", got, err)
+	}
+	// File path is read, validated, and compacted to inline JSON.
+	tmpFile := filepath.Join(t.TempDir(), "profile.json")
+	if err := os.WriteFile(tmpFile, []byte("{\n  \"defaultAction\": \"SCMP_ACT_ERRNO\"\n}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveSeccompOption(tmpFile); err != nil || got != `seccomp={"defaultAction":"SCMP_ACT_ERRNO"}` {
+		t.Fatalf("file path = %q, %v", got, err)
+	}
+	// Missing file fails fast in New().
+	if _, err := New(Config{RuntimeName: "runc", SeccompProfile: "/nonexistent/seccomp-missing.json"}); err == nil {
+		t.Fatal("expected New() to fail-fast on missing seccomp profile file")
+	}
+	// Malformed JSON fails fast in New().
+	badFile := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badFile, []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{RuntimeName: "runc", SeccompProfile: badFile}); err == nil {
+		t.Fatal("expected New() to fail-fast on invalid seccomp JSON")
+	}
 }

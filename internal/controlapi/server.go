@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	sandboxv1 "github.com/kaii9/agent-sandbox/api/gen/sandbox/v1"
 	"github.com/kaii9/agent-sandbox/internal/domain"
 	"github.com/kaii9/agent-sandbox/internal/mcpserver"
@@ -43,7 +41,7 @@ type Config struct {
 	Metrics              *telemetry.Metrics
 }
 
-// Server exposes the external Control Plane HTTP + SSE API.
+// Server exposes the external Control Plane HTTP + SSE API and native MCP Server.
 type Server struct {
 	store       store.Store
 	sched       *scheduler.Scheduler
@@ -150,204 +148,45 @@ type createSessionRequest struct {
 }
 
 type sessionResponse struct {
-	SessionID    string               `json:"session_id"`
-	Template     domain.Template      `json:"template"`
-	State        domain.SessionState  `json:"state"`
-	Source       domain.SessionSource `json:"source,omitempty"`
-	SnapshotKey  string               `json:"snapshot_key,omitempty"`
-	ColdStartMS  int64                `json:"cold_start_ms"`
-	EgressPolicy domain.EgressPolicy  `json:"egress_policy"`
-	ExpiresAt    *time.Time           `json:"expires_at,omitempty"`
-	CreatedAt    time.Time            `json:"created_at"`
-	LastActiveAt time.Time            `json:"last_active_at"`
+	SessionID      string               `json:"session_id"`
+	Template       domain.Template      `json:"template"`
+	State          domain.SessionState  `json:"state"`
+	Source         domain.SessionSource `json:"source,omitempty"`
+	SnapshotKey    string               `json:"snapshot_key,omitempty"`
+	SnapshotSHA256 string               `json:"snapshot_sha256,omitempty"`
+	ColdStartMS    int64                `json:"cold_start_ms"`
+	EgressPolicy   domain.EgressPolicy  `json:"egress_policy"`
+	ExpiresAt      *time.Time           `json:"expires_at,omitempty"`
+	CreatedAt      time.Time            `json:"created_at"`
+	LastActiveAt   time.Time            `json:"last_active_at"`
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID, _ := TenantIDFromContext(ctx)
 
-	if s.rateLimiter != nil {
-		dec, err := s.rateLimiter.Allow(ctx, tenantID)
-		if err != nil {
-			writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "rate limiter error", err))
-			return
-		}
-		if !dec.Allowed {
-			if s.cfg.Metrics != nil {
-				s.cfg.Metrics.ObserveRateLimited("rpm")
-			}
-			retrySec := int(dec.RetryAfter.Seconds())
-			if retrySec < 1 {
-				retrySec = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
-			writeAppError(w, domain.NewError(domain.ErrRateLimited, "tenant rate limit exceeded"))
-			return
-		}
-	}
-
 	var req createSessionRequest
 	if err := decodeJSONBody(r, maxCreateBodyBytes, &req); err != nil {
 		writeAppError(w, err)
 		return
 	}
-	if !domain.IsValidTemplate(req.Template) {
-		writeAppError(w, domain.NewError(domain.ErrInvalidArgument, fmt.Sprintf("unsupported template %q", req.Template)))
-		return
-	}
-	policy, err := req.EgressPolicy.NormalizeAndValidate()
-	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-	if req.TTLSec <= 0 {
-		req.TTLSec = defaultTTLSec
-	}
-	if req.IdleTimeoutSec <= 0 {
-		req.IdleTimeoutSec = defaultIdleTimeoutSec
-	}
 
-	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	reqHash := ""
-	if idemKey != "" {
-		reqHash = fingerprintCreateSession(req.Template, req.TTLSec, req.IdleTimeoutSec, policy)
-	}
-
-	now := time.Now().UTC()
-	sess, replayed, err := s.store.CreateSession(ctx, store.CreateSessionParams{
-		TenantID:       tenantID,
+	sess, replayed, retryAfter, err := s.createSession(ctx, tenantID, createSessionParams{
 		Template:       req.Template,
-		EgressPolicy:   policy,
-		IdleTimeoutSec: req.IdleTimeoutSec,
 		TTLSec:         req.TTLSec,
-		IdempotencyKey: idemKey,
-		RequestHash:    reqHash,
-		Now:            now,
+		IdleTimeoutSec: req.IdleTimeoutSec,
+		EgressPolicy:   req.EgressPolicy,
+		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	})
 	if err != nil {
-		if code, ok := domain.CodeOf(err); ok && code == domain.ErrIdempotencyConflict && s.cfg.Metrics != nil {
-			s.cfg.Metrics.ObserveIdempotency("conflict")
-		}
-		writeAppError(w, err)
+		writeServiceError(w, true, retryAfter, err)
 		return
 	}
+	statusCode := http.StatusCreated
 	if replayed {
-		if s.cfg.Metrics != nil {
-			s.cfg.Metrics.ObserveIdempotency("replayed")
-		}
-		writeJSON(w, http.StatusOK, toSessionResponse(sess))
-		return
+		statusCode = http.StatusOK
 	}
-	if idemKey != "" && s.cfg.Metrics != nil {
-		s.cfg.Metrics.ObserveIdempotency("created")
-	}
-
-	leaseDur := s.effectiveLeaseDuration(req.IdleTimeoutSec, req.TTLSec)
-
-	// Enforce per-tenant active session concurrency quota.
-	if s.quota != nil {
-		qDec, qErr := s.quota.AcquireSession(ctx, tenantID, sess.SessionID, leaseDur)
-		if qErr != nil {
-			s.failCreatingSession(context.Background(), sess.SessionID, tenantID, "")
-			writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "session quota backend error", qErr))
-			return
-		}
-		if !qDec.Allowed {
-			if s.cfg.Metrics != nil {
-				s.cfg.Metrics.ObserveRateLimited("active_quota")
-			}
-			s.failCreatingSession(context.Background(), sess.SessionID, tenantID, "")
-			writeAppError(w, domain.NewError(domain.ErrQuotaExceeded, fmt.Sprintf("tenant active session quota (%d) exceeded", qDec.Limit)))
-			return
-		}
-	}
-
-	leaseTok, err := domain.NewLeaseToken()
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "generate lease token", err))
-		return
-	}
-
-	node, err := s.sched.SelectNode(ctx, req.Template)
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		s.failCreatingSession(context.Background(), sess.SessionID, tenantID, "")
-		writeAppError(w, err)
-		return
-	}
-
-	claim, err := s.store.ClaimSessionLease(ctx, store.ClaimSessionParams{
-		SessionID:     sess.SessionID,
-		TenantID:      tenantID,
-		ExpectedState: domain.SessionStateCreating,
-		TargetState:   domain.SessionStateCreating,
-		NodeID:        node.NodeID,
-		NewLeaseToken: leaseTok,
-		Now:           now,
-		LeaseDuration: leaseDur,
-	})
-	if err != nil || claim.State != store.ClaimAcquired {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, domain.NewError(domain.ErrLeaseFenced, "failed to claim new session lease"))
-		return
-	}
-
-	nodeClient, err := s.clients.Client(node.GRPCAddr)
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		s.failCreatingSession(context.Background(), sess.SessionID, tenantID, leaseTok)
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "connect sandbox node", err))
-		return
-	}
-
-	rpcCtx := telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID)
-	allocResp, err := nodeClient.AllocateSandbox(rpcCtx, &sandboxv1.AllocateRequest{
-		SessionId:      sess.SessionID,
-		TenantId:       tenantID,
-		LeaseToken:     leaseTok,
-		Template:       string(req.Template),
-		EgressPolicy:   egressPolicyToProto(policy),
-		TtlSec:         int32(req.TTLSec),
-		IdleTimeoutSec: int32(req.IdleTimeoutSec),
-	})
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		s.failCreatingSession(context.Background(), sess.SessionID, tenantID, leaseTok)
-		writeAppError(w, fromGRPCError(err))
-		return
-	}
-
-	activeSess, err := s.store.TransitionSessionState(ctx, store.TransitionSessionParams{
-		SessionID:          sess.SessionID,
-		TenantID:           tenantID,
-		ExpectedState:      domain.SessionStateCreating,
-		TargetState:        domain.SessionStateActive,
-		ExpectedLeaseToken: leaseTok,
-		NewLeaseToken:      leaseTok,
-		NodeID:             node.NodeID,
-		SandboxRef:         allocResp.GetSandboxRef(),
-		ColdStartMS:        allocResp.GetColdStartMs(),
-		Source:             domain.SessionSource(allocResp.GetSource()),
-		Now:                time.Now().UTC(),
-		LeaseDuration:      leaseDur,
-	})
-	if err != nil {
-		// Roll back remote sandbox allocation if DB transition was fenced or failed.
-		cleanCtx, cancel := context.WithTimeout(s.clients.OutgoingContext(context.Background()), 5*time.Second)
-		_, _ = nodeClient.DestroySandbox(cleanCtx, &sandboxv1.DestroyRequest{
-			SessionId:  sess.SessionID,
-			LeaseToken: leaseTok,
-			SandboxRef: allocResp.GetSandboxRef(),
-			Force:      true,
-		})
-		cancel()
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, toSessionResponse(activeSess))
+	writeJSON(w, statusCode, toSessionResponse(sess))
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -359,10 +198,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error_code": domain.ErrSessionNotActive,
-			"message":    "session not found",
-		})
+		writeSessionNotFound(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, toSessionResponse(sess))
@@ -397,66 +233,32 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	if len(req.Cmd) == 0 {
-		writeAppError(w, domain.NewError(domain.ErrInvalidArgument, "cmd must be a non-empty array"))
-		return
-	}
 
-	sess, nodeClient, ok := s.resolveActiveSessionNode(w, r, sessionID, tenantID)
-	if !ok {
-		return
-	}
-
-	leaseDur := s.effectiveLeaseDuration(sess.IdleTimeoutSec, sess.TTLSec)
-	now := time.Now().UTC()
-	if renewed, err := s.store.RenewSessionLease(ctx, sess.SessionID, tenantID, sess.LeaseToken, now, leaseDur); err != nil {
-		writeAppError(w, err)
-		return
-	} else if !renewed {
-		writeAppError(w, domain.NewError(domain.ErrLeaseFenced, "session lease expired or fenced"))
-		return
-	}
-	if s.quota != nil {
-		_ = s.quota.RenewSession(ctx, tenantID, sess.SessionID, leaseDur)
-	}
-
-	execID := "exec-" + uuid.NewString()
-	maxOut := stream.NormalizeMaxOutputBytes(req.MaxOutputBytes)
-	_ = s.store.CreateExecRun(ctx, domain.ExecRun{
-		ExecID:    execID,
-		SessionID: sess.SessionID,
-		TenantID:  tenantID,
-		Command:   req.Cmd,
-		Status:    domain.ExecStatusRunning,
-		CreatedAt: now,
-	})
-
-	rpcCtx := telemetry.WithExecID(telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID), execID)
-	gStream, err := nodeClient.ExecStream(rpcCtx, &sandboxv1.ExecRequest{
-		ExecId:         execID,
-		SessionId:      sess.SessionID,
-		LeaseToken:     sess.LeaseToken,
-		SandboxRef:     sess.SandboxRef,
-		Cmd:            req.Cmd,
+	h, found, retryAfter, err := s.startExec(ctx, tenantID, sessionID, execParams{
+		Command:        req.Cmd,
 		Cwd:            req.Cwd,
 		Env:            req.Env,
-		TimeoutSec:     int32(req.TimeoutSec),
-		MaxOutputBytes: maxOut,
+		TimeoutSec:     req.TimeoutSec,
+		MaxOutputBytes: req.MaxOutputBytes,
 	})
 	if err != nil {
-		s.recordExecFailure(execID, domain.ExecStatusFailed, domain.ErrNodeUnavailable, now)
-		writeAppError(w, fromGRPCError(err))
+		writeServiceError(w, found, retryAfter, err)
 		return
 	}
 
 	if wantsJSONExec(r) {
-		s.serveExecJSON(w, execID, maxOut, now, gStream)
+		resp, err := s.collectExecOutput(h)
+		if err != nil {
+			writeAppError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	s.serveExecSSE(w, execID, now, gStream)
+	s.serveExecSSE(w, h)
 }
 
-func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time.Time, gStream sandboxv1.SandboxNodeService_ExecStreamClient) {
+func (s *Server) serveExecSSE(w http.ResponseWriter, h execStreamHandle) {
 	sse := stream.NewSSEWriter(w)
 	var finalStatus = domain.ExecStatusExited
 	var finalExitCode *int
@@ -465,7 +267,7 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 	var finalErrCode domain.ErrorCode
 
 	for {
-		ev, err := gStream.Recv()
+		ev, err := h.Stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -481,7 +283,7 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 				finalStatus = domain.ExecStatusFailed
 				finalErrCode = code
 				_ = sse.WriteEvent("error", 0, map[string]any{
-					"exec_id":    execID,
+					"exec_id":    h.ExecID,
 					"error_code": code,
 					"message":    appErr.Error(),
 				})
@@ -492,7 +294,7 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 		switch p := ev.Payload.(type) {
 		case *sandboxv1.ExecEvent_Started:
 			_ = sse.WriteEvent("start", ev.GetSeq(), map[string]any{
-				"exec_id": execID,
+				"exec_id": h.ExecID,
 				"pid":     p.Started.GetPid(),
 			})
 		case *sandboxv1.ExecEvent_StdoutChunk:
@@ -521,7 +323,7 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 			}
 			finalErrCode = domain.ErrorCode(p.Exited.GetErrorCode())
 			_ = sse.WriteEvent("exit", ev.GetSeq(), map[string]any{
-				"exec_id":      execID,
+				"exec_id":      h.ExecID,
 				"exit_code":    p.Exited.GetExitCode(),
 				"duration_ms":  durationMS,
 				"stdout_bytes": stdoutBytes,
@@ -534,7 +336,7 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 			finalStatus = domain.ExecStatusFailed
 			finalErrCode = domain.ErrorCode(p.Error.GetErrorCode())
 			_ = sse.WriteEvent("error", ev.GetSeq(), map[string]any{
-				"exec_id":    execID,
+				"exec_id":    h.ExecID,
 				"error_code": p.Error.GetErrorCode(),
 				"message":    p.Error.GetMessage(),
 			})
@@ -542,60 +344,9 @@ func (s *Server) serveExecSSE(w http.ResponseWriter, execID string, started time
 	}
 
 	if durationMS == 0 {
-		durationMS = time.Since(started).Milliseconds()
+		durationMS = time.Since(h.Started).Milliseconds()
 	}
-	_ = s.store.CompleteExecRun(context.Background(), execID, finalStatus, finalExitCode, stdoutBytes, stderrBytes, truncated, durationMS, finalErrCode, time.Now().UTC())
-}
-
-func (s *Server) serveExecJSON(w http.ResponseWriter, execID string, maxOut int64, started time.Time, gStream sandboxv1.SandboxNodeService_ExecStreamClient) {
-	stdoutBuf := stream.NewBoundedBuffer(maxOut)
-	stderrBuf := stream.NewBoundedBuffer(maxOut)
-	resp := execJSONResponse{
-		ExecID: execID,
-		Status: domain.ExecStatusExited,
-	}
-
-	for {
-		ev, err := gStream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			appErr := fromGRPCError(err)
-			code, _ := domain.CodeOf(appErr)
-			s.recordExecFailure(execID, domain.ExecStatusFailed, code, started)
-			writeAppError(w, appErr)
-			return
-		}
-		switch p := ev.Payload.(type) {
-		case *sandboxv1.ExecEvent_StdoutChunk:
-			_, _ = stdoutBuf.Write(p.StdoutChunk)
-		case *sandboxv1.ExecEvent_StderrChunk:
-			_, _ = stderrBuf.Write(p.StderrChunk)
-		case *sandboxv1.ExecEvent_Truncated:
-			resp.Truncated = true
-		case *sandboxv1.ExecEvent_Exited:
-			resp.ExitCode = p.Exited.GetExitCode()
-			resp.DurationMS = p.Exited.GetDurationMs()
-			resp.Truncated = resp.Truncated || p.Exited.GetTruncated()
-			if p.Exited.GetStatus() != "" {
-				resp.Status = domain.ExecStatus(p.Exited.GetStatus())
-			}
-			resp.ErrorCode = domain.ErrorCode(p.Exited.GetErrorCode())
-		case *sandboxv1.ExecEvent_Error:
-			resp.Status = domain.ExecStatusFailed
-			resp.ErrorCode = domain.ErrorCode(p.Error.GetErrorCode())
-		}
-	}
-
-	resp.Stdout = stdoutBuf.String()
-	resp.Stderr = stderrBuf.String()
-	if resp.DurationMS == 0 {
-		resp.DurationMS = time.Since(started).Milliseconds()
-	}
-	ec := int(resp.ExitCode)
-	_ = s.store.CompleteExecRun(context.Background(), execID, resp.Status, &ec, int64(len(resp.Stdout)), int64(len(resp.Stderr)), resp.Truncated, resp.DurationMS, resp.ErrorCode, time.Now().UTC())
-	writeJSON(w, http.StatusOK, resp)
+	_ = s.store.CompleteExecRun(context.Background(), h.ExecID, finalStatus, finalExitCode, stdoutBytes, stderrBytes, truncated, durationMS, finalErrCode, time.Now().UTC())
 }
 
 func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request) {
@@ -603,79 +354,15 @@ func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := TenantIDFromContext(ctx)
 	sessionID := chi.URLParam(r, "id")
 
-	cleanPath, err := workspace.ValidateRelativePath(r.URL.Query().Get("path"))
+	res, found, retryAfter, err := s.putFile(ctx, tenantID, sessionID, r.URL.Query().Get("path"), r.Body, r.ContentLength)
 	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-	if r.ContentLength > s.cfg.MaxFileBytes {
-		writeAppError(w, domain.NewError(domain.ErrInvalidArgument, fmt.Sprintf("file exceeds maximum allowed size of %d bytes", s.cfg.MaxFileBytes)))
-		return
-	}
-
-	sess, nodeClient, ok := s.resolveActiveSessionNode(w, r, sessionID, tenantID)
-	if !ok {
-		return
-	}
-
-	rpcCtx := telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID)
-	putStream, err := nodeClient.PutFile(rpcCtx)
-	if err != nil {
-		writeAppError(w, fromGRPCError(err))
-		return
-	}
-	if err := putStream.Send(&sandboxv1.PutFileChunk{
-		Payload: &sandboxv1.PutFileChunk_Meta{
-			Meta: &sandboxv1.PutFileMeta{
-				SessionId:         sess.SessionID,
-				LeaseToken:        sess.LeaseToken,
-				SandboxRef:        sess.SandboxRef,
-				Path:              cleanPath,
-				Mode:              0o644,
-				DeclaredSizeBytes: max(r.ContentLength, 0),
-			},
-		},
-	}); err != nil {
-		writeAppError(w, fromGRPCError(err))
-		return
-	}
-
-	limited := workspace.NewSizeLimitedHashReader(r.Body, s.cfg.MaxFileBytes)
-	bp := stream.DefaultPool.Get()
-	defer stream.DefaultPool.Put(bp)
-	buf := *bp
-
-	for {
-		n, readErr := limited.Read(buf)
-		if n > 0 {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			if sendErr := putStream.Send(&sandboxv1.PutFileChunk{
-				Payload: &sandboxv1.PutFileChunk_Data{Data: chunk},
-			}); sendErr != nil {
-				writeAppError(w, fromGRPCError(sendErr))
-				return
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			_ = putStream.CloseSend()
-			writeAppError(w, readErr)
-			return
-		}
-	}
-
-	resp, err := putStream.CloseAndRecv()
-	if err != nil {
-		writeAppError(w, fromGRPCError(err))
+		writeServiceError(w, found, retryAfter, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":       resp.GetPath(),
-		"size_bytes": resp.GetSizeBytes(),
-		"sha256":     resp.GetSha256(),
+		"path":       res.Path,
+		"size_bytes": res.SizeBytes,
+		"sha256":     res.SHA256,
 	})
 }
 
@@ -684,27 +371,9 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := TenantIDFromContext(ctx)
 	sessionID := chi.URLParam(r, "id")
 
-	cleanPath, err := workspace.ValidateRelativePath(r.URL.Query().Get("path"))
+	getStream, found, retryAfter, err := s.openGetFile(ctx, tenantID, sessionID, r.URL.Query().Get("path"), s.cfg.MaxFileBytes)
 	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-
-	sess, nodeClient, ok := s.resolveActiveSessionNode(w, r, sessionID, tenantID)
-	if !ok {
-		return
-	}
-
-	rpcCtx := telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID)
-	getStream, err := nodeClient.GetFile(rpcCtx, &sandboxv1.GetFileRequest{
-		SessionId:  sess.SessionID,
-		LeaseToken: sess.LeaseToken,
-		SandboxRef: sess.SandboxRef,
-		Path:       cleanPath,
-		MaxBytes:   s.cfg.MaxFileBytes,
-	})
-	if err != nil {
-		writeAppError(w, fromGRPCError(err))
+		writeServiceError(w, found, retryAfter, err)
 		return
 	}
 
@@ -742,104 +411,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := TenantIDFromContext(ctx)
 	sessionID := chi.URLParam(r, "id")
 
-	sess, found, err := s.store.GetSession(ctx, sessionID, tenantID)
+	destroyed, found, err := s.destroySession(ctx, tenantID, sessionID)
 	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error_code": domain.ErrSessionNotActive,
-			"message":    "session not found",
-		})
-		return
-	}
-
-	// Idempotent DELETE: already destroyed returns 200 OK.
-	if sess.State == domain.SessionStateDestroyed {
-		writeJSON(w, http.StatusOK, toSessionResponse(sess))
-		return
-	}
-
-	now := time.Now().UTC()
-	destroyTok, err := domain.NewLeaseToken()
-	if err != nil {
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "generate token", err))
-		return
-	}
-
-	var activeTok string
-	if sess.LeaseToken != "" && sess.LeaseExpiresAt != nil && now.Before(*sess.LeaseExpiresAt) {
-		updated, tErr := s.store.TransitionSessionState(ctx, store.TransitionSessionParams{
-			SessionID:          sess.SessionID,
-			TenantID:           tenantID,
-			ExpectedState:      sess.State,
-			TargetState:        domain.SessionStateDestroying,
-			ExpectedLeaseToken: sess.LeaseToken,
-			NewLeaseToken:      destroyTok,
-			Now:                now,
-			LeaseDuration:      30 * time.Second,
-		})
-		if tErr != nil {
-			writeAppError(w, tErr)
-			return
-		}
-		activeTok = updated.LeaseToken
-	} else {
-		claim, cErr := s.store.ClaimSessionLease(ctx, store.ClaimSessionParams{
-			SessionID:     sess.SessionID,
-			TenantID:      tenantID,
-			ExpectedState: sess.State,
-			TargetState:   domain.SessionStateDestroying,
-			NodeID:        sess.NodeID,
-			NewLeaseToken: destroyTok,
-			Now:           now,
-			LeaseDuration: 30 * time.Second,
-		})
-		if cErr != nil {
-			writeAppError(w, cErr)
-			return
-		}
-		if claim.State == store.ClaimTerminal {
-			writeJSON(w, http.StatusOK, toSessionResponse(claim.Session))
-			return
-		}
-		if claim.State != store.ClaimAcquired {
-			writeAppError(w, domain.NewError(domain.ErrLeaseFenced, "session state changed during destroy"))
-			return
-		}
-		activeTok = destroyTok
-	}
-
-	// Best-effort remote sandbox destroy on node (using Force: true after lease transition).
-	if sess.NodeID != "" && sess.SandboxRef != "" {
-		if node, ok := s.sched.LookupNode(sess.NodeID); ok && node.GRPCAddr != "" {
-			if client, cErr := s.clients.Client(node.GRPCAddr); cErr == nil {
-				rpcCtx, cancel := context.WithTimeout(s.clients.OutgoingContext(ctx), 10*time.Second)
-				_, _ = client.DestroySandbox(rpcCtx, &sandboxv1.DestroyRequest{
-					SessionId:  sess.SessionID,
-					LeaseToken: sess.LeaseToken,
-					SandboxRef: sess.SandboxRef,
-					Force:      true,
-				})
-				cancel()
-			}
-		}
-	}
-
-	s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-
-	destroyed, err := s.store.TransitionSessionState(ctx, store.TransitionSessionParams{
-		SessionID:          sess.SessionID,
-		TenantID:           tenantID,
-		ExpectedState:      domain.SessionStateDestroying,
-		TargetState:        domain.SessionStateDestroyed,
-		ExpectedLeaseToken: activeTok,
-		ClearLease:         true,
-		Now:                time.Now().UTC(),
-	})
-	if err != nil {
-		writeAppError(w, err)
+		writeServiceError(w, found, 0, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toSessionResponse(destroyed))
@@ -850,101 +424,18 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := TenantIDFromContext(ctx)
 	sessionID := chi.URLParam(r, "id")
 
-	sess, nodeClient, ok := s.resolveActiveSessionNode(w, r, sessionID, tenantID)
-	if !ok {
-		return
-	}
-
-	now := time.Now().UTC()
-	leaseDur := s.effectiveLeaseDuration(sess.IdleTimeoutSec, sess.TTLSec)
-
-	// CAS ACTIVE -> PAUSING keeping the container's active lease token so concurrent
-	// exec/pause/delete requests are fenced while SnapshotWorkspace runs.
-	pausingSess, err := s.store.TransitionSessionState(ctx, store.TransitionSessionParams{
-		SessionID:          sess.SessionID,
-		TenantID:           tenantID,
-		ExpectedState:      domain.SessionStateActive,
-		TargetState:        domain.SessionStatePausing,
-		ExpectedLeaseToken: sess.LeaseToken,
-		NewLeaseToken:      sess.LeaseToken,
-		Now:                now,
-		LeaseDuration:      max(leaseDur, 2*time.Minute),
-	})
+	res, found, retryAfter, err := s.pauseSession(ctx, tenantID, sessionID)
 	if err != nil {
-		writeAppError(w, err)
+		writeServiceError(w, found, retryAfter, err)
 		return
 	}
-
-	snapshotKey := fmt.Sprintf("snapshots/%s/%s/%d.tar.zst", tenantID, sess.SessionID, now.UnixNano())
-	rpcCtx := telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID)
-	snapResp, snapErr := nodeClient.SnapshotWorkspace(rpcCtx, &sandboxv1.SnapshotRequest{
-		SessionId:       sess.SessionID,
-		LeaseToken:      pausingSess.LeaseToken,
-		SandboxRef:      pausingSess.SandboxRef,
-		ObjectKey:       snapshotKey,
-		MaxArchiveBytes: workspace.DefaultMaxArchiveBytes,
-	})
-	if snapErr != nil {
-		// Rollback PAUSING -> ACTIVE so the running container and user workspace remain intact.
-		_, rbErr := s.store.TransitionSessionState(context.Background(), store.TransitionSessionParams{
-			SessionID:          sess.SessionID,
-			TenantID:           tenantID,
-			ExpectedState:      domain.SessionStatePausing,
-			TargetState:        domain.SessionStateActive,
-			ExpectedLeaseToken: pausingSess.LeaseToken,
-			NewLeaseToken:      pausingSess.LeaseToken,
-			Now:                time.Now().UTC(),
-			LeaseDuration:      leaseDur,
-		})
-		if rbErr != nil {
-			_, _ = s.store.TransitionSessionState(context.Background(), store.TransitionSessionParams{
-				SessionID:          sess.SessionID,
-				TenantID:           tenantID,
-				ExpectedState:      domain.SessionStatePausing,
-				TargetState:        domain.SessionStateFailed,
-				ExpectedLeaseToken: pausingSess.LeaseToken,
-				ClearLease:         true,
-				Now:                time.Now().UTC(),
-			})
-		}
-		writeAppError(w, fromGRPCError(snapErr))
-		return
-	}
-
-	// Snapshot persisted cleanly: destroy underlying container and free active quota.
-	destroyCtx, destroyCancel := context.WithTimeout(s.clients.OutgoingContext(context.Background()), 15*time.Second)
-	_, _ = nodeClient.DestroySandbox(destroyCtx, &sandboxv1.DestroyRequest{
-		SessionId:  sess.SessionID,
-		LeaseToken: pausingSess.LeaseToken,
-		SandboxRef: pausingSess.SandboxRef,
-		Force:      true,
-	})
-	destroyCancel()
-
-	s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-
-	pausedSess, err := s.store.TransitionSessionState(context.Background(), store.TransitionSessionParams{
-		SessionID:          sess.SessionID,
-		TenantID:           tenantID,
-		ExpectedState:      domain.SessionStatePausing,
-		TargetState:        domain.SessionStatePaused,
-		ExpectedLeaseToken: pausingSess.LeaseToken,
-		ClearLease:         true,
-		SnapshotKey:        snapResp.GetObjectKey(),
-		Now:                time.Now().UTC(),
-	})
-	if err != nil {
-		writeAppError(w, err)
-		return
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id":         pausedSess.SessionID,
-		"state":              pausedSess.State,
-		"snapshot_key":       pausedSess.SnapshotKey,
-		"snapshot_sha256":    snapResp.GetSha256(),
-		"archive_size_bytes": snapResp.GetArchiveSizeBytes(),
-		"file_count":         snapResp.GetFileCount(),
+		"session_id":         res.Session.SessionID,
+		"state":              res.Session.State,
+		"snapshot_key":       res.Session.SnapshotKey,
+		"snapshot_sha256":    res.SnapshotSHA256,
+		"archive_size_bytes": res.ArchiveSizeBytes,
+		"file_count":         res.FileCount,
 	})
 }
 
@@ -953,199 +444,21 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := TenantIDFromContext(ctx)
 	sessionID := chi.URLParam(r, "id")
 
-	sess, found, err := s.store.GetSession(ctx, sessionID, tenantID)
+	res, found, retryAfter, err := s.resumeSession(ctx, tenantID, sessionID)
 	if err != nil {
-		writeAppError(w, err)
+		writeServiceError(w, found, retryAfter, err)
 		return
 	}
-	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error_code": domain.ErrSessionNotActive,
-			"message":    "session not found",
-		})
-		return
-	}
-	if sess.State != domain.SessionStatePaused || sess.SnapshotKey == "" {
-		writeAppError(w, domain.NewError(domain.ErrSessionNotActive, fmt.Sprintf("session cannot resume from state %s", sess.State)))
-		return
-	}
-
-	leaseDur := s.effectiveLeaseDuration(sess.IdleTimeoutSec, sess.TTLSec)
-	if s.quota != nil {
-		qDec, qErr := s.quota.AcquireSession(ctx, tenantID, sess.SessionID, leaseDur)
-		if qErr != nil {
-			writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "session quota backend error", qErr))
-			return
-		}
-		if !qDec.Allowed {
-			if s.cfg.Metrics != nil {
-				s.cfg.Metrics.ObserveRateLimited("active_quota")
-			}
-			writeAppError(w, domain.NewError(domain.ErrQuotaExceeded, fmt.Sprintf("tenant active session quota (%d) exceeded", qDec.Limit)))
-			return
-		}
-	}
-
-	resumeTok, err := domain.NewLeaseToken()
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "generate lease token", err))
-		return
-	}
-
-	now := time.Now().UTC()
-	claim, err := s.store.ClaimSessionLease(ctx, store.ClaimSessionParams{
-		SessionID:     sess.SessionID,
-		TenantID:      tenantID,
-		ExpectedState: domain.SessionStatePaused,
-		TargetState:   domain.SessionStateResuming,
-		NewLeaseToken: resumeTok,
-		Now:           now,
-		LeaseDuration: max(leaseDur, 2*time.Minute),
-	})
-	if err != nil {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, err)
-		return
-	}
-	if claim.State != store.ClaimAcquired {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, domain.NewError(domain.ErrLeaseFenced, "session is already resuming or not paused"))
-		return
-	}
-
-	rollbackPaused := func() {
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		_, _ = s.store.TransitionSessionState(context.Background(), store.TransitionSessionParams{
-			SessionID:          sess.SessionID,
-			TenantID:           tenantID,
-			ExpectedState:      domain.SessionStateResuming,
-			TargetState:        domain.SessionStatePaused,
-			ExpectedLeaseToken: resumeTok,
-			ClearLease:         true,
-			Now:                time.Now().UTC(),
-		})
-	}
-
-	node, err := s.sched.SelectNode(ctx, sess.Template)
-	if err != nil {
-		rollbackPaused()
-		writeAppError(w, err)
-		return
-	}
-	nodeClient, err := s.clients.Client(node.GRPCAddr)
-	if err != nil {
-		rollbackPaused()
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "connect sandbox node", err))
-		return
-	}
-
-	rpcCtx := telemetry.WithSessionID(s.clients.OutgoingContext(ctx), sess.SessionID)
-	allocResp, err := nodeClient.AllocateSandbox(rpcCtx, &sandboxv1.AllocateRequest{
-		SessionId:      sess.SessionID,
-		TenantId:       tenantID,
-		LeaseToken:     resumeTok,
-		Template:       string(sess.Template),
-		EgressPolicy:   egressPolicyToProto(sess.EgressPolicy),
-		TtlSec:         int32(sess.TTLSec),
-		IdleTimeoutSec: int32(sess.IdleTimeoutSec),
-	})
-	if err != nil {
-		rollbackPaused()
-		writeAppError(w, fromGRPCError(err))
-		return
-	}
-
-	restoreResp, err := nodeClient.RestoreWorkspace(rpcCtx, &sandboxv1.RestoreRequest{
-		SessionId:       sess.SessionID,
-		LeaseToken:      resumeTok,
-		SandboxRef:      allocResp.GetSandboxRef(),
-		ObjectKey:       sess.SnapshotKey,
-		MaxExtractBytes: workspace.DefaultMaxExtractBytes,
-		MaxFileCount:    workspace.DefaultMaxExtractFiles,
-	})
-	if err != nil {
-		cleanCtx, cancel := context.WithTimeout(s.clients.OutgoingContext(context.Background()), 10*time.Second)
-		_, _ = nodeClient.DestroySandbox(cleanCtx, &sandboxv1.DestroyRequest{
-			SessionId:  sess.SessionID,
-			LeaseToken: resumeTok,
-			SandboxRef: allocResp.GetSandboxRef(),
-			Force:      true,
-		})
-		cancel()
-		rollbackPaused()
-		writeAppError(w, fromGRPCError(err))
-		return
-	}
-
-	activeSess, err := s.store.TransitionSessionState(context.Background(), store.TransitionSessionParams{
-		SessionID:          sess.SessionID,
-		TenantID:           tenantID,
-		ExpectedState:      domain.SessionStateResuming,
-		TargetState:        domain.SessionStateActive,
-		ExpectedLeaseToken: resumeTok,
-		NewLeaseToken:      resumeTok,
-		NodeID:             node.NodeID,
-		SandboxRef:         allocResp.GetSandboxRef(),
-		ColdStartMS:        allocResp.GetColdStartMs(),
-		Source:             domain.SessionSource(allocResp.GetSource()),
-		Now:                time.Now().UTC(),
-		LeaseDuration:      leaseDur,
-	})
-	if err != nil {
-		cleanCtx, cancel := context.WithTimeout(s.clients.OutgoingContext(context.Background()), 10*time.Second)
-		_, _ = nodeClient.DestroySandbox(cleanCtx, &sandboxv1.DestroyRequest{
-			SessionId:  sess.SessionID,
-			LeaseToken: resumeTok,
-			SandboxRef: allocResp.GetSandboxRef(),
-			Force:      true,
-		})
-		cancel()
-		s.releaseQuotaBestEffort(tenantID, sess.SessionID)
-		writeAppError(w, err)
-		return
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id":     activeSess.SessionID,
-		"template":       activeSess.Template,
-		"state":          activeSess.State,
-		"source":         activeSess.Source,
-		"cold_start_ms":  activeSess.ColdStartMS,
-		"restored_bytes": restoreResp.GetRestoredBytes(),
-		"file_count":     restoreResp.GetFileCount(),
-		"expires_at":     activeSess.LeaseExpiresAt,
+		"session_id":     res.Session.SessionID,
+		"template":       res.Session.Template,
+		"state":          res.Session.State,
+		"source":         res.Session.Source,
+		"cold_start_ms":  res.Session.ColdStartMS,
+		"restored_bytes": res.RestoredBytes,
+		"file_count":     res.FileCount,
+		"expires_at":     res.Session.LeaseExpiresAt,
 	})
-}
-
-func (s *Server) resolveActiveSessionNode(w http.ResponseWriter, r *http.Request, sessionID, tenantID string) (domain.Session, sandboxv1.SandboxNodeServiceClient, bool) {
-	sess, found, err := s.store.GetSession(r.Context(), sessionID, tenantID)
-	if err != nil {
-		writeAppError(w, err)
-		return domain.Session{}, nil, false
-	}
-	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error_code": domain.ErrSessionNotActive,
-			"message":    "session not found",
-		})
-		return domain.Session{}, nil, false
-	}
-	if sess.State != domain.SessionStateActive || sess.SandboxRef == "" || sess.NodeID == "" {
-		writeAppError(w, domain.NewError(domain.ErrSessionNotActive, fmt.Sprintf("session is in state %s", sess.State)))
-		return domain.Session{}, nil, false
-	}
-	node, ok := s.sched.LookupNode(sess.NodeID)
-	if !ok || node.GRPCAddr == "" {
-		writeAppError(w, domain.NewError(domain.ErrNodeUnavailable, "assigned sandbox node unavailable"))
-		return domain.Session{}, nil, false
-	}
-	client, err := s.clients.Client(node.GRPCAddr)
-	if err != nil {
-		writeAppError(w, domain.WrapError(domain.ErrNodeUnavailable, "dial sandbox node", err))
-		return domain.Session{}, nil, false
-	}
-	return sess, client, true
 }
 
 func (s *Server) effectiveLeaseDuration(idleSec, ttlSec int) time.Duration {
@@ -1159,7 +472,10 @@ func (s *Server) effectiveLeaseDuration(idleSec, ttlSec int) time.Duration {
 	return d
 }
 
-func (s *Server) failCreatingSession(ctx context.Context, sessionID, tenantID, leaseTok string) {
+func (s *Server) failCreatingSession(ctx context.Context, sessionID, tenantID, leaseTok, idemKey string) {
+	if idemKey != "" {
+		_ = s.store.DeleteIdempotencyKey(ctx, tenantID, idemKey)
+	}
 	now := time.Now().UTC()
 	if leaseTok != "" {
 		_, _ = s.store.TransitionSessionState(ctx, store.TransitionSessionParams{
@@ -1258,16 +574,17 @@ func egressPolicyToProto(p domain.EgressPolicy) *sandboxv1.EgressPolicy {
 
 func toSessionResponse(s domain.Session) sessionResponse {
 	return sessionResponse{
-		SessionID:    s.SessionID,
-		Template:     s.Template,
-		State:        s.State,
-		Source:       s.Source,
-		SnapshotKey:  s.SnapshotKey,
-		ColdStartMS:  s.ColdStartMS,
-		EgressPolicy: s.EgressPolicy,
-		ExpiresAt:    s.LeaseExpiresAt,
-		CreatedAt:    s.CreatedAt,
-		LastActiveAt: s.LastActiveAt,
+		SessionID:      s.SessionID,
+		Template:       s.Template,
+		State:          s.State,
+		Source:         s.Source,
+		SnapshotKey:    s.SnapshotKey,
+		SnapshotSHA256: s.SnapshotSHA256,
+		ColdStartMS:    s.ColdStartMS,
+		EgressPolicy:   s.EgressPolicy,
+		ExpiresAt:      s.LeaseExpiresAt,
+		CreatedAt:      s.CreatedAt,
+		LastActiveAt:   s.LastActiveAt,
 	}
 }
 
@@ -1304,6 +621,30 @@ func fromGRPCError(err error) error {
 	default:
 		return domain.NewError(domain.ErrNodeUnavailable, msg)
 	}
+}
+
+func writeServiceError(w http.ResponseWriter, found bool, retryAfter time.Duration, err error) {
+	if retryAfter > 0 {
+		retrySec := int(retryAfter.Seconds())
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+	}
+	if !found {
+		if code, ok := domain.CodeOf(err); ok && code == domain.ErrSessionNotActive {
+			writeSessionNotFound(w)
+			return
+		}
+	}
+	writeAppError(w, err)
+}
+
+func writeSessionNotFound(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error_code": domain.ErrSessionNotActive,
+		"message":    "session not found",
+	})
 }
 
 func writeAppError(w http.ResponseWriter, err error) {

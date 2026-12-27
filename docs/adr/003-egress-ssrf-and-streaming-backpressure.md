@@ -26,3 +26,14 @@ Multi-tenant AI Coding Agent sandboxes introduce three high-severity operational
 3. **Streaming Output Backpressure (`internal/stream`, `internal/nodeagent`)**:
    - Pool 32 KiB transfer buffers via `sync.Pool` (`*[]byte` pointers) and enforce `OutputLimiter` per execution, emitting a single `OUTPUT_TRUNCATED` SSE/gRPC event on cap breach and dropping excess bytes without allocating.
    - Propagate HTTP SSE disconnect `r.Context()` cancellation end-to-end through gRPC `ExecStream` into synchronous sandbox process-group termination (`kill -KILL -pgid`).
+
+## Known Security Boundaries & v2 Hardening Roadmap
+
+1. **In-Container File I/O Same-UID TOCTOU Window (`PutFile` / `GetFile`)**:
+   - In v1.x, `internal/runtime/docker` verifies workspace symlinks inside the container via `readlink -f` followed by `cat` / shell redirection (`>`). While this reliably blocks static symlinks and `../` traversal (verified by `RT-07`), a malicious background process running concurrently under the same sandbox UID (`65532`) could theoretically race the window between `readlink -f` and `open(2)` (same-UID TOCTOU) to swap a regular file for a symlink targeting a world-readable file inside the container (e.g., `/etc/passwd`).
+   - **Blast Radius Containment**: Even if won, the race remains strictly confined inside the single-tenant gVisor (`runsc`) sandbox with `ReadOnlyRootfs=true`, NonRoot `65532:65532`, `CapDrop=ALL`, and no host/cross-tenant secrets mounted.
+   - **v2 Elimination Plan**: Replace the shell wrapper with either (a) a tiny static helper binary using Linux `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` anchored on an open `/workspace` dirfd, or (b) the Docker Engine `/containers/{id}/archive` API with host-side tar entry verification before extraction/streaming.
+
+2. **Egress `allowlist` Isolation Requirement**:
+   - As hardened in v1.1, `nodeagent` fails closed (`EGRESS_BLOCKED`) whenever an `allowlist` session is requested without an isolated `--internal` Docker network (`SANDBOX_EGRESS_NETWORK`, see `deploy/linux-host/setup-egress-network.sh`), preventing containers from bypassing `HTTP_PROXY` over a default routable `bridge`.
+
